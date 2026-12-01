@@ -63,7 +63,7 @@ The secret is `ADMIN_API_CLIENT_SECRET` or `STS_ADMIN_API_CLIENT_SECRET`. Every 
 - **Sign in** sends a signed grant request; iya-sts asks you to sign in and approve, sends the browser back to `/callback` with the interaction hash, and the continuation returns a key-bound access token and who you are.
 - **Token cache** shows the token's expiry and the auto-rotation countdown; **Rotate now** and **Revoke this token** use its management URI.
 - **Grant** shows the access token, the continuation and management URIs, the grant's CAEP session ids and the subject information.
-- **CAEP events**: the application's stream, polled with the active account's token. Each event is routed to the account it names: `session-revoked` for `gnap-grant:<id>` ends the account holding that grant.
+- **CAEP events**: the application's stream, polled with the active account's token, and **Request verification event**. Each event is routed to the account it names: `session-revoked` for `gnap-grant:<id>` ends the account holding that grant.
 
 Try it: revoke the grant on your iya-sts portal (**Your account → GNAP grants**), or revoke the token from the page, and watch the event log.
 
