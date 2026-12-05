@@ -7,10 +7,10 @@ title: Development and releases
 ## Tests
 
 ```sh
-npm install
-npm test
-npm run test:types
+docker build --target test .
 ```
+
+That image runs `npm test`, `npm run test:types` and the manifest check.
 
 The tests run with `node:test` against a strict in-memory GNAP authorization server, resource server and SSF transmitter (`packages/gnap-caep-client/test/stub-as.js`), injected through the library's `fetch` option. The stub shares no signing code with the library: it parses `Signature-Input`, rebuilds the RFC 9421 signature base, recomputes the `Content-Digest` and verifies the signature with node's crypto, and computes the interaction hash itself. The suite covers:
 
@@ -31,7 +31,7 @@ Node.js 24.22.1 or later is required (`.nvmrc`).
 
 | Workflow | Runs on | Does |
 |---|---|---|
-| `tests.yml` | every push and pull request | `npm test`, `npm run test:types`, then builds the demo container and smoke-tests the page, its headers and its modules |
+| `tests.yml` | every push and pull request | `docker build --target test` (`npm test`, `npm run test:types`, the manifest check), then builds the demo container and smoke-tests the page, its headers and its modules |
 | `npm-publish.yml` | pushes to `main` and `develop` that change the package | tests, stamps the version, packs and publishes to npm with provenance |
 | `pages.yml` | pushes to `main` that change the docs or the source | builds this site and the API references |
 
