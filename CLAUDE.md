@@ -6,7 +6,7 @@ The server-side library is [gnap-caep-risc-nodejs](https://github.com/rcbj/gnap-
 
 Documentation: <https://rcbj.github.io/gnap-caep-js/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 24.22.1 or later. That is the engines field and the only version in the test matrix. It is the release that fixes HTTP2Shell (CVE-2026-111497).
+Node.js 24.22.1 or later. That is the engines field. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image. 24.22.1 is the release that fixes HTTP2Shell (CVE-2026-111497).
 
 ## Layout
 
@@ -44,15 +44,12 @@ The finish URI is `location.origin` plus `/callback`. The package README is the 
 ## Tests
 
 ```sh
-npm ci
-npm test
-npm run test:types
-npm run version:check
+docker build --target test .
 ```
 
-`npm test` runs `node:test` on `packages/gnap-caep-client/test/*.test.js` and `scripts/*.test.mjs`, against a strict in-memory grant server, resource server, and SSF transmitter. `test:types` builds the declarations and type-checks consumers, including the `ts` examples in the documentation. `version:check` fails unless every manifest is `M.N.0`.
+The test stage runs `npm test`, `npm run test:types` and the manifest check. `npm test` runs `node:test` on `packages/gnap-caep-client/test/*.test.js` and `scripts/*.test.mjs`, against a strict in-memory grant server, resource server, and SSF transmitter. `test:types` builds the declarations and type-checks consumers, including the `ts` examples in the documentation. `version:check` fails unless every manifest is `M.N.0`. The stage installs `openssl` because the TLS suite mints certificates with it. It is not the default target, so `docker build .` still produces the demo. Do not run Node or npm on the host for the suite.
 
-`.github/workflows/tests.yml` also builds the demo image and checks the page. That job publishes host port 3000. Do not run it while a demo is already bound there. The in-process commands above do not need the container.
+`.github/workflows/tests.yml` runs that build on every push and pull request, then builds the demo image and checks the page. The demo job publishes host port 3000. Do not run it while a demo is already bound there.
 
 ## Live test and the nightly suite
 
@@ -66,7 +63,7 @@ The demo's signal handlers await `accounts.end()`. Ending an account stops its s
 
 TLS: the host script takes the one self-signed certificate from the chain `GET /tls/server-certificate` serves (`CN = sts Root CA`), verifies iya-sts against it, and mounts it into the browser container, which adds it to Chromium's NSS database (`certutil`, trust `C,,`). The browser is never told to ignore certificate errors. Every `ssl.SSLContext` the script makes sets TLS 1.2 as the minimum. Secrets (the management API secret, the test user's password) reach containers as `-e NAME`, never on a command line, and nothing derived from them is printed. Container names: `iya-sts-live-gnap-caep-js`, `gnap-caep-js-live-demo`, `gnap-caep-js-live-browser`; images `gnap-caep-js-live:demo` and `gnap-caep-js-live:browser`. Never bind 3000, 8081 or 18481 to 18495.
 
-`.github/workflows/nightly.yml` runs at 06:19 UTC (`19 6 * * *`) and on demand: the unit suite in `node:24.22.1-bookworm-slim`, then the live test. That image has no `openssl`, and `scripts/configure-iya-sts.test.mjs` mints the TLS suite's certificates with it, so the job installs `openssl` before `npm test` (#39). `tests.yml` has no schedule.
+`.github/workflows/nightly.yml` runs at 06:19 UTC (`19 6 * * *`) and on demand: `docker build --target test .`, then the live test. The test stage installs `openssl` because `scripts/configure-iya-sts.test.mjs` mints the TLS suite's certificates with it (#39). `tests.yml` has no schedule.
 
 `scripts/configure-iya-sts.mjs` never prints a generated test-user password: it writes it to `demo/generated/<user>.password` (mode 0600) and prints the path. `demo/generated/` is in `.gitignore` and `.dockerignore`. Every management call is verified, against `--ca` (the live driver passes the root it checked) or against the root taken on first use after the host-name and link checks.
 
