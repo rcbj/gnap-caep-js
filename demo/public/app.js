@@ -130,7 +130,7 @@ async function applyConfig(cfg) {
     finishUri: FINISH_URI,
     access: cfg.access,
     signals: cfg.signals,
-    display: { name: 'GNAP CAEP demo', uri: `${ORIGIN}/`, ...cfg.display },
+    display: { name: 'gnap-caep-js demo', uri: `${ORIGIN}/`, ...cfg.display },
     // The registered application this browser's key is an instance of: the AS accepts an unregistered key
     // when class_id names a registered client (iya-sts: gnap.unregisteredInstances, #1216).
     classId: cfg.application,
@@ -146,7 +146,7 @@ async function applyConfig(cfg) {
     console.warn('[demo] id_token verification is off:', err.message);
     return GNAPClient.discover({
       grantEndpoint: cfg.grantEndpoint, finishUri: FINISH_URI, access: cfg.access, signals: cfg.signals,
-      display: { name: 'GNAP CAEP demo', uri: `${ORIGIN}/`, ...cfg.display },
+      display: { name: 'gnap-caep-js demo', uri: `${ORIGIN}/`, ...cfg.display },
       classId: cfg.application, subject: { subIdFormats: cfg.subIdFormats, assertionFormats: [] }, keyStore,
     });
   });

@@ -33,7 +33,7 @@
  *
  * It also adds the application to the native roles SSF_READ and SSF_MANAGE (application members), for
  * whichever of those rights the file asks for. `"signals": false` skips both. It creates a test user
- * (default gnap-demo-user) to approve the
+ * (default gnap-caep-js-demo-user) to approve the
  * grant. Its password is GNAP_DEMO_USER_PASSWORD, or one is generated and written to
  * demo/generated/<user>.password (mode 0600); only that path is printed, never the password. An existing
  * user keeps its password. Running it again adds the same values to the existing application.
@@ -79,8 +79,8 @@ export function usage() {
                  (default: $PUBLIC_URL). Without it, the origin is http://localhost:<port>,
                  <port> being the running demo's PORT, then $PORT, or 3000.
   --identifier   The application's identifier, which the demo sends as class_id
-                 (default: the file's "application", else gnap-caep-demo)
-  --test-user    The test user to create (default: gnap-demo-user). Its password is
+                 (default: the file's "application", else gnap-caep-js-demo)
+  --test-user    The test user to create (default: gnap-caep-js-demo-user). Its password is
                  $GNAP_DEMO_USER_PASSWORD, or one is generated and written to
                  demo/generated/<user>.password (mode 0600). It is never printed.
   --no-test-user Do not create a test user.
@@ -97,7 +97,7 @@ export function parseArgs(argv, env = process.env) {
     publicUrl: String(env.PUBLIC_URL ?? '').replace(/\/+$/, ''),
     // Set when --public-url or a non-empty PUBLIC_URL was given. The default does not count.
     publicUrlGiven: Boolean(env.PUBLIC_URL),
-    testUser: 'gnap-demo-user',
+    testUser: 'gnap-caep-js-demo-user',
     identifier: undefined,
     dryRun: false,
     help: false,
@@ -213,7 +213,7 @@ export function planFor({ file, identifier, publicUrl, testUser }) {
   };
   const calls = [{
     method: 'POST', path: '/applications/create', why: `create the GNAP client ${identifier}`,
-    body: { identifier, kind: 'gnap-client', name: 'gnap-caep-client demo', protocols: ['gnap'], fields },
+    body: { identifier, kind: 'gnap-client', name: 'gnap-caep-js demo', protocols: ['gnap'], fields },
     onExists: 'update',
   }];
   for (const { scope, role } of SSF_ROLES.filter((r) => file.scopes.includes(r.scope))) {
@@ -415,7 +415,7 @@ export async function main(argv = process.argv.slice(2)) {
     return;
   }
   const file = readGnapFile(readFileSync(args.config, 'utf8'), args.config);
-  const identifier = args.identifier || file.application || 'gnap-caep-demo';
+  const identifier = args.identifier || file.application || 'gnap-caep-js-demo';
   const publicUrl = publicUrlFor({
     publicUrl: args.publicUrl,
     publicUrlGiven: args.publicUrlGiven,
