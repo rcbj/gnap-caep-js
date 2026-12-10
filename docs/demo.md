@@ -19,7 +19,7 @@ Open <http://localhost:3000>. The page reads [`demo/public/gnap.json`](https://g
 | `grantEndpoint` | `https://localhost:8081/gnap` | iya-sts's grant endpoint in the default realm |
 | `transmitterIssuer` | `https://localhost:8081` | the SSF transmitter |
 | `idTokenIssuer` | `https://localhost:8081` | verifies the `id_token` subject assertion |
-| `application` | `gnap-caep-demo` | the registered application, sent as `class_id`; also the assertion's expected audience |
+| `application` | `gnap-caep-js-demo` | the registered application, sent as `class_id`; also the assertion's expected audience |
 | `access` | `["ssf.read", "ssf.manage"]` | the rights asked for |
 | `signals` | omitted (on) | `false` turns CAEP and RISC off: the grant drops `ssf.read` and `ssf.manage`, and the page does not start a receiver or contact a transmitter. If those were the only rights, set `access` to a right the authorization server grants. The shipped file leaves this off the object, so the receiver still starts. |
 | `subIdFormats`, `assertionFormats` | `["iss_sub", "opaque"]`, `["id_token"]` | who the person is |
@@ -41,9 +41,9 @@ ADMIN_API_CLIENT_SECRET=… npm run configure-iya-sts
 
 [`scripts/configure-iya-sts.mjs`](https://github.com/rcbj/gnap-caep-js/blob/main/scripts/configure-iya-sts.mjs) gets a management API token as `sts-api-client`, then:
 
-- creates the application `gnap-caep-demo`, kind `gnap-client`, protocol GNAP, with no key, `gnapFinishUri` (`<public-url>/callback`, the only address the interaction is sent to), `gnapInteractionStartModes` (`redirect`), `appCorsOrigin` (the demo's origin), `gnapInstanceId` (the identifier: the `client_id` in the access tokens, which iya-sts's CORS check resolves the application by), `gnapDisplayUri`, and `oauthAllowedScope` (`ssf.read ssf.manage`, the protected rights the grant asks for);
+- creates the application `gnap-caep-js-demo`, kind `gnap-client`, protocol GNAP, with no key, `gnapFinishUri` (`<public-url>/callback`, the only address the interaction is sent to), `gnapInteractionStartModes` (`redirect`), `appCorsOrigin` (the demo's origin), `gnapInstanceId` (the identifier: the `client_id` in the access tokens, which iya-sts's CORS check resolves the application by), `gnapDisplayUri`, and `oauthAllowedScope` (`ssf.read ssf.manage`, the protected rights the grant asks for);
 - adds the application to `SSF_READ` and `SSF_MANAGE` when `access` names those rights. `"signals": false` skips both;
-- creates a test user, `gnap-demo-user`. Its password is `GNAP_DEMO_USER_PASSWORD`, or one is generated and written to `demo/generated/gnap-demo-user.password` (mode 0600); the script prints only that path, never the password.
+- creates a test user, `gnap-caep-js-demo-user`. Its password is `GNAP_DEMO_USER_PASSWORD`, or one is generated and written to `demo/generated/gnap-caep-js-demo-user.password` (mode 0600); the script prints only that path, never the password.
 
 | Option | Use |
 |---|---|

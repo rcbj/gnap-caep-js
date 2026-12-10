@@ -19,13 +19,13 @@ describe('configure-iya-sts', () => {
   it('writes a generated password to <user>.password, mode 0600, and never prints it', () => {
     const dir = mkdtempSync(join(tmpdir(), 'gnap-password-'));
     try {
-      const path = savePassword('gnap-demo-user', 's3cret-value', join(dir, 'generated'));
-      assert.equal(path, join(dir, 'generated', 'gnap-demo-user.password'));
+      const path = savePassword('gnap-caep-js-demo-user', 's3cret-value', join(dir, 'generated'));
+      assert.equal(path, join(dir, 'generated', 'gnap-caep-js-demo-user.password'));
       assert.equal(readFileSync(path, 'utf8'), 's3cret-value\n');
       assert.equal(statSync(path).mode & 0o777, 0o600);
       // An existing, wider file is narrowed.
       writeFileSync(path, 'old', { mode: 0o644 });
-      savePassword('gnap-demo-user', 'again', join(dir, 'generated'));
+      savePassword('gnap-caep-js-demo-user', 'again', join(dir, 'generated'));
       assert.equal(statSync(path).mode & 0o777, 0o600);
       assert.throws(() => savePassword('../x', 'p', dir), /cannot name a file/);
     } finally {
@@ -39,7 +39,7 @@ describe('configure-iya-sts', () => {
     const file = readGnapFile(readFileSync(DEMO_FILE, 'utf8'));
     assert.equal(file.realmBase, 'https://localhost:8081');
     assert.deepEqual(file.scopes, ['ssf.read', 'ssf.manage']);
-    assert.equal(file.application, 'gnap-caep-demo');
+    assert.equal(file.application, 'gnap-caep-js-demo');
     const realm = readGnapFile(JSON.stringify({ grantEndpoint: 'https://sts.test/realm/r1/gnap', access: [{ type: 'ssf', actions: ['write'] }] }));
     assert.equal(realm.realmBase, 'https://sts.test/realm/r1');
     assert.deepEqual(realm.scopes, ['ssf.manage']);
@@ -57,14 +57,14 @@ describe('configure-iya-sts', () => {
 
   it('plans the application, the SSF roles and the test user', () => {
     const file = readGnapFile(readFileSync(DEMO_FILE, 'utf8'));
-    const { calls, fields, finishUri } = planFor({ file, identifier: 'gnap-caep-demo', publicUrl: 'http://localhost:3000', testUser: 'gnap-demo-user' });
+    const { calls, fields, finishUri } = planFor({ file, identifier: 'gnap-caep-js-demo', publicUrl: 'http://localhost:3000', testUser: 'gnap-caep-js-demo-user' });
     assert.equal(finishUri, 'http://localhost:3000/callback');
     assert.deepEqual(calls.map((c) => c.path), ['/applications/create', '/roles/add-member', '/roles/add-member', '/users/create']);
     assert.equal(calls[0].body.kind, 'gnap-client');
     assert.deepEqual(calls[0].body.protocols, ['gnap']);
     assert.deepEqual(fields.gnapFinishUri, ['http://localhost:3000/callback']);
     assert.deepEqual(fields.appCorsOrigin, ['http://localhost:3000']);
-    assert.equal(fields.gnapInstanceId, 'gnap-caep-demo', 'the token\'s client_id, which iya-sts\'s CORS check resolves');
+    assert.equal(fields.gnapInstanceId, 'gnap-caep-js-demo', 'the token\'s client_id, which iya-sts\'s CORS check resolves');
     assert.deepEqual(fields.oauthAllowedScope, ['ssf.read', 'ssf.manage']);
     assert.equal(fields.gnapKey, undefined, 'no key is registered: each browser\'s key is an instance, named by class_id');
     assert.deepEqual(calls.slice(1, 3).map((c) => c.body.role), ['SSF_READ', 'SSF_MANAGE']);
@@ -92,7 +92,7 @@ describe('configure-iya-sts', () => {
     const file = readGnapFile(readFileSync(DEMO_FILE, 'utf8'));
     const onPort = publicUrlFor({ publicUrlGiven: false, envPort: '3001' });
     assert.equal(onPort, 'http://localhost:3001');
-    const plan = planFor({ file, identifier: 'gnap-caep-demo', publicUrl: onPort, testUser: 'gnap-demo-user' });
+    const plan = planFor({ file, identifier: 'gnap-caep-js-demo', publicUrl: onPort, testUser: 'gnap-caep-js-demo-user' });
     assert.equal(plan.finishUri, 'http://localhost:3001/callback');
     assert.equal(plan.fields.gnapDisplayUri, 'http://localhost:3001/');
     assert.deepEqual(plan.fields.gnapFinishUri, ['http://localhost:3001/callback']);
@@ -109,7 +109,7 @@ describe('configure-iya-sts', () => {
     assert.equal(demoPort('nope', undefined), undefined);
     const containerWins = publicUrlFor({ publicUrlGiven: false, envPort: '3000', containerPort: '3001' });
     assert.equal(containerWins, 'http://localhost:3001');
-    const moved = planFor({ file, identifier: 'gnap-caep-demo', publicUrl: containerWins, testUser: '' });
+    const moved = planFor({ file, identifier: 'gnap-caep-js-demo', publicUrl: containerWins, testUser: '' });
     assert.equal(moved.finishUri, 'http://localhost:3001/callback');
     assert.equal(moved.fields.gnapDisplayUri, 'http://localhost:3001/');
     assert.equal(publicUrlFor({ publicUrlGiven: false }), 'http://localhost:3000');

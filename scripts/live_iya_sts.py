@@ -72,9 +72,9 @@ BROWSER_IMAGE = "gnap-caep-js-live:browser"
 
 PROFILE = {
     "repo": "gnap-caep-js",
-    "application": "gnap-caep-demo",
+    "application": "gnap-caep-js-demo",
     "test_user_env": "GNAP_DEMO_USER_PASSWORD",
-    "test_user": "gnap-demo-user",
+    "test_user": "gnap-caep-js-demo-user",
 }
 
 
