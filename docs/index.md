@@ -12,7 +12,7 @@ A **GNAP** ([RFC 9635](https://www.rfc-editor.org/rfc/rfc9635)) client library f
 - **Several accounts:** several people signed in to one browser, with one active account per tab.
 - **CAEP:** the application's Shared Signals stream, with one handler per CAEP event and a hook for your own logic. `signals` defaults to on. `"signals": false` turns CAEP and RISC off: the grant drops `ssf.read` and `ssf.manage`, and the page does not start a receiver or contact a transmitter. If those were the only rights, set `access` to a right the authorization server grants.
 
-It uses Web APIs only and depends on nothing but [`jose`](https://github.com/panva/jose). It is the GNAP counterpart of [oidc-caep-client](https://rcbj.github.io/oidc-caep-client/), built against [iya-sts](https://rcbj.github.io/iya-sts/gnap.html).
+It uses Web APIs only and depends on [`jose`](https://github.com/panva/jose) and, for the signature algorithms WebCrypto lacks, the audited pure-JavaScript [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum), [`@noble/curves`](https://github.com/paulmillr/noble-curves) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (all MIT). It verifies RSA, ECDSA, EdDSA (Ed25519 and Ed448), ES256K, ML-DSA, SLH-DSA and composite ML-DSA signatures; the noble code is loaded only when a token needs it. It is the GNAP counterpart of [oidc-caep-client](https://rcbj.github.io/oidc-caep-client/), built against [iya-sts](https://rcbj.github.io/iya-sts/gnap.html).
 
 ## Install
 
