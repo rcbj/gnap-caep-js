@@ -1,5 +1,6 @@
-import { createRemoteJWKSet, customFetch, errors as joseErrors, jwtVerify } from 'jose';
+import { createRemoteJWKSet, customFetch, errors as joseErrors } from 'jose';
 import { ASYMMETRIC_JWS_ALGS } from './algs.js';
+import { verifyJwt } from './jws.js';
 import { discoverGrantServer, discoverOpenIdProvider, validateGrantServerMetadata } from './discovery.js';
 import { GNAPClientError, GNAPError, ValidationError } from './errors.js';
 import { GrantSet } from './grant-set.js';
@@ -711,7 +712,7 @@ export class GNAPClient extends Emitter {
       const cfg = this.#config.idToken;
       let verified;
       try {
-        ({ payload: verified } = await jwtVerify(idToken.value, this.#jwks, {
+        ({ payload: verified } = await verifyJwt(idToken.value, this.#jwks, {
           algorithms: cfg.algorithms ?? ASYMMETRIC_JWS_ALGS,
           issuer: cfg.issuer,
           ...(cfg.audience !== undefined ? { audience: cfg.audience } : {}),

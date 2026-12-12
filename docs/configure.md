@@ -109,7 +109,7 @@ const client = await GNAPClient.discover({
 | `subject.subIdFormats` | `['iss_sub', 'opaque']` | RFC 9493 formats to ask for, narrowed to what the AS offers. `iss_sub` sets `claims.iss` and `claims.sub`; `opaque` is a fallback `sub`; `account` (`acct:user@host`) sets `claims.uid`, the person's username, and is what to display. |
 | `subject.assertionFormats` | none | `['id_token']` asks for an OpenID Connect ID token as well. |
 | `subject: false` | — | Ask for nothing: tokens only, nobody signed in. `AccountManager` needs a subject. |
-| `idToken` | none | `{ issuer, jwksUri?, audience?, algorithms? }`: verify the ID token assertion against the issuer's keys (found through its OpenID configuration when `jwksUri` is absent). It must name the same `sub`, and its profile claims (`name`, `email`, `email_verified`, ...) are added to `claims`. Without `idToken`, an assertion is kept as received and **never decoded**. |
+| `idToken` | none | `{ issuer, jwksUri?, audience?, algorithms? }`: verify the ID token assertion against the issuer's keys, in any algorithm of `ASYMMETRIC_JWS_ALGS` (RSA, ECDSA, ES256K, EdDSA on Ed25519 or Ed448, ML-DSA, SLH-DSA, composite ML-DSA) or only those `algorithms` lists (found through its OpenID configuration when `jwksUri` is absent). It must name the same `sub`, and its profile claims (`name`, `email`, `email_verified`, ...) are added to `claims`. Without `idToken`, an assertion is kept as received and **never decoded**. |
 
 On iya-sts, ask for `account`: its ID token carries no profile claims, and `sub` is an opaque `urn:uuid:…`.
 

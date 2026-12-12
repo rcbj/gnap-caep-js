@@ -73,4 +73,4 @@ Each tab has one active account; the others stay signed in, dormant. **Sign out*
 
 ## The server
 
-[`demo/server.js`](https://github.com/rcbj/gnap-caep-js/blob/main/demo/server.js) serves the page (also at `/callback`), `/gnap.json`, the library and `jose` as ES modules, with a CSP allowing only this origin's scripts and the import map by its hash, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and `Cache-Control: no-store` on the page.
+[`demo/server.js`](https://github.com/rcbj/gnap-caep-js/blob/main/demo/server.js) serves the page (also at `/callback`), `/gnap.json`, the library, `jose` and the `@noble/*` signature modules (fetched only for a token in an algorithm WebCrypto lacks) as ES modules, with a CSP allowing only this origin's scripts and the import map by its hash, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and `Cache-Control: no-store` on the page.

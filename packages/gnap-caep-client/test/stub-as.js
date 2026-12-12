@@ -44,11 +44,12 @@ const VERIFY_ALGS = {
 };
 
 export async function createStubAS(opts = {}) {
-  const { issuer = 'https://as.test', tokenTtl = 3600, metadataOverride = {} } = opts;
+  // idTokenSigner: a test signer (test/support/test-signers.js) for the id_token assertions, in place of RS256.
+  const { issuer = 'https://as.test', tokenTtl = 3600, metadataOverride = {}, idTokenSigner } = opts;
   const grantEndpoint = `${issuer}/gnap`;
   const { privateKey, publicKey } = await generateKeyPair('RS256');
   const kid = 'as-k1';
-  const jwks = { keys: [{ ...(await exportJWK(publicKey)), kid, alg: 'RS256', use: 'sig' }] };
+  const jwks = { keys: [{ ...(await exportJWK(publicKey)), kid, alg: 'RS256', use: 'sig' }, ...(idTokenSigner ? [idTokenSigner.jwk] : [])] };
 
   const state = {
     grants: new Map(), tokens: new Map(), manage: new Map(), nonces: new Set(), streams: new Map(),
@@ -130,6 +131,13 @@ export async function createStubAS(opts = {}) {
     b64u(createHash(method === 'sha-512' ? 'sha512' : 'sha256').update([clientNonce, serverNonce, ref, grantEndpoint].join('\n')).digest());
 
   async function idToken(sub, extra = {}) {
+    if (idTokenSigner) {
+      const now = Math.floor(Date.now() / 1000);
+      return idTokenSigner.sign({}, {
+        email: `${sub}@example.com`, email_verified: true, preferred_username: sub, name: `User ${sub}`, ...extra,
+        iss: issuer, sub: state.idTokenSub ?? sub, aud: 'demo-client', iat: now, exp: now + 300,
+      });
+    }
     return new SignJWT({ email: `${sub}@example.com`, email_verified: true, preferred_username: sub, name: `User ${sub}`, ...extra })
       .setProtectedHeader({ alg: 'RS256', kid }).setIssuer(issuer).setSubject(state.idTokenSub ?? sub)
       .setAudience('demo-client').setIssuedAt().setExpirationTime('5m').sign(privateKey);
