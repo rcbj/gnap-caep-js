@@ -1,4 +1,4 @@
-import { base64url, decodeProtectedHeader, errors, jwtVerify, UnsecuredJWT } from 'jose';
+import { base64url, decodeProtectedHeader, errors, importJWK, jwtVerify, UnsecuredJWT } from 'jose';
 
 /**
  * JWT verification for every algorithm in `ASYMMETRIC_JWS_ALGS`.
@@ -199,6 +199,43 @@ async function selectKeys(keySource, header) {
   }
   if (!found.length) throw new errors.JWKSNoMatchingKey();
   return found;
+}
+
+/** WebCrypto verification parameters for the algorithms jose verifies (RFC 7518; ECDSA as raw r || s). */
+const WEBCRYPTO_VERIFY = {
+  ES256: { name: 'ECDSA', hash: 'SHA-256' }, ES384: { name: 'ECDSA', hash: 'SHA-384' }, ES512: { name: 'ECDSA', hash: 'SHA-512' },
+  PS256: { name: 'RSA-PSS', saltLength: 32 }, PS384: { name: 'RSA-PSS', saltLength: 48 }, PS512: { name: 'RSA-PSS', saltLength: 64 },
+  RS256: { name: 'RSASSA-PKCS1-v1_5' }, RS384: { name: 'RSASSA-PKCS1-v1_5' }, RS512: { name: 'RSASSA-PKCS1-v1_5' },
+};
+
+/**
+ * Verifies a signature over arbitrary bytes with a public JWK, in the JWS algorithm's signature
+ * encoding: what an RFC 9421 signature with a JWS algorithm (section 3.3.7) carries. Every algorithm
+ * in `ASYMMETRIC_JWS_ALGS`. Never throws: a malformed key or signature is `false`.
+ * @param {string} alg
+ * @param {Record<string, any>} jwk
+ * @param {Uint8Array} input
+ * @param {Uint8Array} sig
+ * @returns {Promise<boolean>}
+ */
+export async function verifySignatureBytes(alg, jwk, input, sig) {
+  try {
+    if (!jwk || typeof jwk !== 'object' || (jwk.alg !== undefined && jwk.alg !== alg)) return false;
+    if (OWN_ALGS.has(alg) && !keyFitsAlg(jwk, alg)) return false;
+    if (alg === 'EdDSA' && jwk.crv === 'Ed25519') {
+      const key = await importJWK({ kty: 'OKP', crv: 'Ed25519', x: jwk.x }, 'Ed25519');
+      return await crypto.subtle.verify({ name: 'Ed25519' }, /** @type {CryptoKey} */ (key), /** @type {BufferSource} */ (sig), /** @type {BufferSource} */ (input));
+    }
+    if (OWN_ALGS.has(alg)) return await verifySignature(alg, jwk, input, sig);
+    const params = WEBCRYPTO_VERIFY[alg];
+    if (!params) return false;
+    const { kty, crv, x, y, n, e } = jwk;
+    if (kty === 'RSA' && Math.ceil((decodeKeyMember(n)?.length ?? 0) * 8) < 2048) return false;
+    const key = await importJWK(Object.fromEntries(Object.entries({ kty, crv, x, y, n, e }).filter(([, v]) => v !== undefined)), alg);
+    return await crypto.subtle.verify(params, /** @type {CryptoKey} */ (key), /** @type {BufferSource} */ (sig), /** @type {BufferSource} */ (input));
+  } catch {
+    return false;
+  }
 }
 
 /**

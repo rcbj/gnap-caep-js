@@ -150,7 +150,7 @@ export class GNAPClient extends Emitter {
   get securityFeatures() {
     return {
       keyProof: 'httpsig (RFC 9421) with Content-Digest (RFC 9530), tag "gnap"',
-      clientKey: this.key ? { alg: this.key.alg, thumbprint: this.key.thumbprint, extractable: !!this.key.keyPair?.privateKey?.extractable } : undefined,
+      clientKey: this.key ? { alg: this.key.alg, thumbprint: this.key.thumbprint, extractable: this.key.extractable ?? !!this.key.keyPair?.privateKey?.extractable } : undefined,
       boundTokens: this.#config.requireBoundTokens ? 'required: a bearer token is refused' : 'preferred',
       interactionHash: `${this.#config.hashMethod}, checked in constant time; each pending grant single use and expiring`,
       finishNonce: 'random 256-bit per grant request',
@@ -194,7 +194,7 @@ export class GNAPClient extends Emitter {
 
     if (!c.key) {
       const alg = c.alg ?? 'ES256';
-      if (!CLIENT_KEY_ALGS.includes(alg)) throw new ValidationError(`Unsupported client key alg ${alg}`);
+      if (!CLIENT_KEY_ALGS.includes(alg)) throw new ValidationError(`Unsupported client key alg ${alg} (supported: ${CLIENT_KEY_ALGS.join(', ')})`);
       c.key = await ClientKey.loadOrCreate(c.keyStore ?? new MemoryKeyStore(), { alg });
     }
     this.key = c.key;
