@@ -12,6 +12,11 @@ It is the GNAP counterpart of [`oidc-caep-client`](https://github.com/rcbj/oidc-
 | [`demo`](demo) | A demo single-page app, run in one container. |
 | [`scripts/configure-iya-sts.mjs`](scripts/configure-iya-sts.mjs) | Registers the demo as a GNAP client on a running iya-sts. |
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Install
 
 ```sh

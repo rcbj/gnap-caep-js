@@ -14,6 +14,11 @@ A **GNAP** ([RFC 9635](https://www.rfc-editor.org/rfc/rfc9635)) client library f
 
 It uses Web APIs only and depends on nothing but [`jose`](https://github.com/panva/jose). It is the GNAP counterpart of [oidc-caep-client](https://rcbj.github.io/oidc-caep-client/), built against [iya-sts](https://rcbj.github.io/iya-sts/gnap.html).
 
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](algorithms.md).
+
 ## Install
 
 ```sh
