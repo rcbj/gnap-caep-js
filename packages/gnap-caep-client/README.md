@@ -6,7 +6,7 @@ A **GNAP** client library for **browser apps** ([RFC 9635](https://www.rfc-edito
 - caching access tokens and rotating them before they expire;
 - subscribing to **CAEP** events through the OpenID Shared Signals Framework, with **one handler per CAEP event**.
 
-In GNAP the client is its **key**. There is no `client_id` and no secret: the library generates a key in the browser (by default a non-extractable WebCrypto ES256 key; see [Key extractability](#signed-by-the-library)), presents it in the first request, and signs every request with it using HTTP message signatures ([RFC 9421](https://www.rfc-editor.org/rfc/rfc9421)). Every access token is bound to that key.
+In GNAP the client is its **key**. There is no `client_id` and no secret: the library generates a key in the browser (by default a non-extractable WebCrypto ES256 key; see [Key extractability](../../docs/algorithms.md#signed-by-the-library)), presents it in the first request, and signs every request with it using HTTP message signatures ([RFC 9421](https://www.rfc-editor.org/rfc/rfc9421)). Every access token is bound to that key.
 
 It uses Web APIs only (`fetch`, WebCrypto, `URL`, Web Storage, IndexedDB), so it runs in browsers and in Node.js 24.22.1 or later (the release that fixes HTTP2Shell, CVE-2026-111497). Its dependencies are [`jose`](https://github.com/panva/jose) and, for the signature algorithms WebCrypto lacks, the audited pure-JavaScript [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum), [`@noble/curves`](https://github.com/paulmillr/noble-curves) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (all MIT).
 
