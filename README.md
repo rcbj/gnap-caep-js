@@ -20,6 +20,10 @@ npm install gnap-caep-client
 
 See the [package README](packages/gnap-caep-client/README.md) for the reference and the [SPA guide](packages/gnap-caep-client/docs/spa-guide.md) for a walkthrough.
 
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](docs/algorithms.md).
+
 ## Run the demo
 
 ```sh

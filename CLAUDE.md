@@ -1,18 +1,20 @@
 # gnap-caep-js
 
-A GNAP client (RFC 9635) for a browser application, and a CAEP receiver. The published package name is `gnap-caep-client`. The page holds a non-extractable key and identifies the registered application with a `class_id`. The source is JavaScript with JSDoc, and the only runtime dependency is `jose`.
+A GNAP client (RFC 9635) for a browser application, and a CAEP receiver. The published package name is `gnap-caep-client`. The page holds a key (non-extractable with the default ES256) and identifies the registered application with a `class_id`. The source is JavaScript with JSDoc. The runtime dependencies are `jose` and, for the JWS algorithms browsers' WebCrypto lacks, `@noble/post-quantum`, `@noble/curves` and `@noble/hashes` (MIT, audited), which `src/jws.js` imports lazily.
 
 The server-side library is [gnap-caep-risc-nodejs](https://github.com/rcbj/gnap-caep-risc-nodejs). That one holds a private key and proves it with mutual TLS, an HTTP message signature, or a detached JWS. Configuration names match where the two overlap.
 
 Documentation: <https://rcbj.github.io/gnap-caep-js/>. The license is the MIT License in `LICENSE`. The Business Source License used by iya-sts does not apply here.
 
-Node.js 24.22.1 or later. That is the engines field. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image. 24.22.1 is the release that fixes HTTP2Shell (CVE-2026-111497).
+Node.js 24.22.1 or later. That is the engines field. Continuous integration runs the suite with `docker build --target test` in the Node 26.13.1 image, and again in node:24.22.1-alpine (the `floor` job in `tests.yml`) so the engines floor stays proven. 24.22.1 is the release that fixes HTTP2Shell (CVE-2026-111497); Node.js 24.8 is the oldest whose `node:crypto` has every signature algorithm the library verifies. Do not lower the floor below either.
+
+Signature algorithms: the "Signature algorithms" section of `docs/algorithms.md` (served as the docs site's reference page) names every JWS algorithm the library verifies, in one table, with the runtime notes. Keep both in step with `ASYMMETRIC_JWS_ALGS` in `src/algs.js`. `packages/gnap-caep-client/test/signature-algorithms.test.js` holds them: it runs the iya-sts interop vectors in `test/fixtures/sig-interop` through the public verification paths and fails if an algorithm on the list has no passing vector. The same section's *Signed by the library* subsection (the `httpsig` key proof only: `CLIENT_KEY_ALGS`, `GNAP_PENDING_ALGS` and `ClientKey` in `src/keys.js`, the byte-held algorithms in `src/signer.js`, `signRequest` in `src/httpsig.js`) and the *Encryption algorithms* section (none; plus the other cryptography) say what the library signs and that it encrypts nothing; change them with that code. The READMEs and `docs/index.md` link to that page. `test/outbound.test.js` holds them: a guard against the iya-sts list, sign and verify per algorithm, and the iya-sts harness artifacts with `OUTBOUND_ARTIFACTS_DIR` (the post-quantum ones marked as rcbj/iya-sts#2709).
 
 ## Layout
 
 | Path | What it is |
 |---|---|
-| `packages/gnap-caep-client` | The library published to npm as `gnap-caep-client`. Source is `src/*.js` (`gnap-client.js`, `keys.js`, `httpsig.js`, `grant-set.js`, `accounts.js`, `caep/`). Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations that are not committed. |
+| `packages/gnap-caep-client` | The library published to npm as `gnap-caep-client`. Source is `src/*.js` (`gnap-client.js`, `jws.js` (verifies every algorithm in `algs.js`: jose for RS/PS/ES/Ed25519, noble for the rest), `keys.js`, `httpsig.js`, `grant-set.js`, `accounts.js`, `caep/`). Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations that are not committed. |
 | `demo` | The static demo. `demo/server.js` serves `demo/public/` (`app.js`, `gnap.json`). |
 | `scripts` | `configure-iya-sts.mjs` registers the finish URI on iya-sts. `version.mjs` stamps the published version. |
 | `docs` | The GitHub Pages site. |
@@ -47,7 +49,7 @@ The finish URI is `location.origin` plus `/callback`. The package README is the 
 docker build --target test .
 ```
 
-The test stage runs `npm test`, `npm run test:types` and the manifest check. `npm test` runs `node:test` on `packages/gnap-caep-client/test/*.test.js` and `scripts/*.test.mjs`, against a strict in-memory grant server, resource server, and SSF transmitter. `test:types` builds the declarations and type-checks consumers, including the `ts` examples in the documentation. `version:check` fails unless every manifest is `M.N.0`. The stage installs `openssl` because the TLS suite mints certificates with it. It is not the default target, so `docker build .` still produces the demo. Do not run Node or npm on the host for the suite.
+The test stage runs `npm test`, `npm run test:types` and the manifest check. `npm test` runs `node:test` on `packages/gnap-caep-client/test/*.test.js` and `scripts/*.test.mjs`, against a strict in-memory grant server, resource server, and SSF transmitter. `test/signature-algorithms.test.js` runs the iya-sts interop vectors in `test/fixtures/sig-interop/` (data only; regenerate with `sig-interop-vectors/generate.mjs`) through `SSFReceiver.validateSet`, verifies an `id_token` assertion in every listed algorithm (signed by `test/support/test-signers.js` through the stub AS's `idTokenSigner`), and fails if an algorithm in `ASYMMETRIC_JWS_ALGS` has no passing vector. `test:types` builds the declarations and type-checks consumers, including the `ts` examples in the documentation. `version:check` fails unless every manifest is `M.N.0`. The stage installs `openssl` because the TLS suite mints certificates with it. It is not the default target, so `docker build .` still produces the demo. Do not run Node or npm on the host for the suite.
 
 `.github/workflows/tests.yml` runs that build on every push and pull request, then builds the demo image and checks the page. The demo job publishes host port 3000. Do not run it while a demo is already bound there.
 

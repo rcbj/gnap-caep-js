@@ -6,9 +6,9 @@ A **GNAP** client library for **browser apps** ([RFC 9635](https://www.rfc-edito
 - caching access tokens and rotating them before they expire;
 - subscribing to **CAEP** events through the OpenID Shared Signals Framework, with **one handler per CAEP event**.
 
-In GNAP the client is its **key**. There is no `client_id` and no secret: the library generates a key in the browser (non-extractable WebCrypto), presents it in the first request, and signs every request with it using HTTP message signatures ([RFC 9421](https://www.rfc-editor.org/rfc/rfc9421)). Every access token is bound to that key.
+In GNAP the client is its **key**. There is no `client_id` and no secret: the library generates a key in the browser (by default a non-extractable WebCrypto ES256 key; see [Key extractability](../../docs/algorithms.md#signed-by-the-library)), presents it in the first request, and signs every request with it using HTTP message signatures ([RFC 9421](https://www.rfc-editor.org/rfc/rfc9421)). Every access token is bound to that key.
 
-It uses Web APIs only (`fetch`, WebCrypto, `URL`, Web Storage, IndexedDB), so it runs in browsers and in Node.js 24.22.1 or later (the release that fixes HTTP2Shell, CVE-2026-111497). Its only dependency is [`jose`](https://github.com/panva/jose).
+It uses Web APIs only (`fetch`, WebCrypto, `URL`, Web Storage, IndexedDB), so it runs in browsers and in Node.js 24.22.1 or later (the release that fixes HTTP2Shell, CVE-2026-111497). Its dependencies are [`jose`](https://github.com/panva/jose) and, for the signature algorithms WebCrypto lacks, the audited pure-JavaScript [`@noble/post-quantum`](https://github.com/paulmillr/noble-post-quantum), [`@noble/curves`](https://github.com/paulmillr/noble-curves) and [`@noble/hashes`](https://github.com/paulmillr/noble-hashes) (all MIT).
 
 **New to the library?** [Building a browser single-page app](docs/spa-guide.md) walks through it step by step. This README is the reference.
 
@@ -30,24 +30,28 @@ npm install gnap-caep-client
 
 **TypeScript.** The package ships declarations generated from the source's JSDoc. Use `"module": "NodeNext"` (or a bundler's resolution) so TypeScript reads the package's `exports`. The exported types include `GNAPClientConfig`, `GrantSet`, `SSFReceiverConfig`, `SecurityEvent`, `SecurityEventHandler`, `SSFErrorContext`, `Account`, `AccountManagerOptions`, `TokenStore` and `KeyStore`.
 
-**Loading it in the browser.** With a bundler, `import { GNAPClient } from 'gnap-caep-client'`. Without one, serve `node_modules/gnap-caep-client/src/` and `jose`'s browser build (`node_modules/jose/dist/webapi/`) and map them in an import map, as the demo does:
+**Loading it in the browser.** With a bundler, `import { GNAPClient } from 'gnap-caep-client'`. Without one, serve `node_modules/gnap-caep-client/src/`, `jose`'s browser build (`node_modules/jose/dist/webapi/`) and the three `@noble/*` package directories, and map them in an import map, as the demo does. The `@noble/*` modules are fetched only when a token uses an algorithm WebCrypto lacks ([Signature algorithms](../../docs/algorithms.md#signature-algorithms)):
 
 ```html
-<script type="importmap">{"imports":{"jose":"/vendor/jose/index.js","gnap-caep-client":"/lib/index.js"}}</script>
+<script type="importmap">{"imports":{"jose":"/vendor/jose/index.js","gnap-caep-client":"/lib/index.js","@noble/post-quantum/":"/vendor/noble-post-quantum/","@noble/curves/":"/vendor/noble-curves/","@noble/hashes/":"/vendor/noble-hashes/"}}</script>
 ```
+
+## Signature and encryption algorithms
+
+What this library verifies, what it signs, and what it encrypts or decrypts is in [Signature and encryption algorithms](../../docs/algorithms.md).
 
 ## Security features
 
 | Protection | What the library does |
 |---|---|
-| **The key is the client** | A key pair generated with WebCrypto, **non-extractable** by default: script in the page can ask it to sign but can never read it out. `IndexedDBKeyStore` keeps it across page loads; `WebStorageKeyStore` keeps an extractable copy per tab. The JWK's `kid` is its RFC 7638 thumbprint. |
+| **The key is the client** | A key pair generated with WebCrypto, **non-extractable** by default (ES256; the ES256K, ML-DSA, SLH-DSA and composite keys are held as bytes and are extractable): script in the page can ask it to sign but can never read it out. `IndexedDBKeyStore` keeps it across page loads; `WebStorageKeyStore` keeps an extractable copy per tab. The JWK's `kid` is its RFC 7638 thumbprint. |
 | **Every request signed** (`httpsig`, RFC 9635 section 7.3.1) | An RFC 9421 HTTP message signature over `@method`, `@target-uri`, `content-digest` (RFC 9530, SHA-256) when there is content, and `authorization` when a token is presented, with `created`, a fresh `nonce`, `keyid` and the `gnap` tag. An AS that does not list `httpsig` in `key_proofs_supported` is refused. |
 | **Key-bound access tokens** | Tokens are presented as `Authorization: GNAP <token>` with a signature. A token issued with the `bearer` flag is refused (`requireBoundTokens`, default on), and a key-bound token is never rotated into a bearer one. |
 | **Interaction hash** (section 4.2.3) | The redirect finish carries `hash` and `interact_ref`, never a token. The hash is recomputed from the client's nonce, the AS's nonce, `interact_ref` and the grant endpoint, and compared in constant time. It is how the client recognises its grant: each pending grant is **single use**, **expires** after `transactionTtlSec` (default 10 minutes) and is bound to the grant endpoint and key that started it. |
 | **Finish hygiene** | Refuses tokens in the finish redirect (`access_token`, `value`, ... including in the fragment) and repeated parameters. |
 | **Mix-up defence** (section 11.12) | The discovery document must name the configured grant endpoint, and the interaction hash covers it. |
 | **Continuation and management URIs** | The AS's `continue.uri` and `manage.uri` receive tokens, so they must use TLS and be on the grant endpoint's origin. |
-| **Subject information** (section 3.4) | Asks only for the `sub_id_formats` and `assertion_formats` the AS supports. `iss_sub` gives the person's `iss` and `sub`; `opaque` gives `sub` with the grant endpoint as `iss`. An `id_token` assertion is verified when `idToken` is configured (signature, `iss`, `aud`, `exp`) and must name the same `sub`; otherwise it is kept as received and **never decoded** into `claims`. |
+| **Subject information** (section 3.4) | Asks only for the `sub_id_formats` and `assertion_formats` the AS supports. `iss_sub` gives the person's `iss` and `sub`; `opaque` gives `sub` with the grant endpoint as `iss`. An `id_token` assertion is verified when `idToken` is configured (signature in one of the [signature algorithms](../../docs/algorithms.md#signature-algorithms), `iss`, `aud`, `exp`) and must name the same `sub`; otherwise it is kept as received and **never decoded** into `claims`. |
 | **Account binding** | `expectedSub` (and `AccountManager.reauthenticate()`) refuses a grant approved by anybody else (`account_mismatch`) and revokes it. |
 | **TLS** | The grant endpoint, the finish URI, the interaction URI, the JWKS and every SSF URL must use `https`; loopback `http` is allowed for development. |
 | **Rotation** | Concurrent rotations are merged into one request, and across tabs a Web Lock ensures a management token is never presented twice. A deletion waits for a rotation in flight. |
@@ -185,7 +189,7 @@ await caep.start({ catchUp: true });                    // discover, create or r
 
 `onEventReceived` runs once for every accepted event, before the typed handlers; the default, `logEventReceived`, prints the event's name and `jti` only. `onEvent(uri, fn)`, `onAnyEvent(fn)` and `onUnhandledEvent(fn)` handle anything else, RISC included.
 
-**SET validation:** a compact JWS with `typ` `secevent+jwt` and an asymmetric algorithm, verified against the transmitter's JWKS; `iss` the transmitter; `aud` the stream's (fails closed without one); `jti`, `iat` and exactly one event; `iat` not in the future; a stream event about this stream; a replayed `jti` dropped. **Acknowledgement:** only after the handlers ran without throwing, up to `maxDeliveryAttempts` (default 5); only a definitely invalid SET is reported as an error; polls never overlap; `stop()` sends the acknowledgements still owed, and a handler may await it on its own receiver (it then returns at once, and the poll sends them when it ends); the poll endpoint must be on the transmitter's origin.
+**SET validation:** a compact JWS with `typ` `secevent+jwt` and one of the [signature algorithms](../../docs/algorithms.md#signature-algorithms), verified against the transmitter's JWKS; `iss` the transmitter; `aud` the stream's (fails closed without one); `jti`, `iat` and exactly one event; `iat` not in the future; a stream event about this stream; a replayed `jti` dropped. **Acknowledgement:** only after the handlers ran without throwing, up to `maxDeliveryAttempts` (default 5); only a definitely invalid SET is reported as an error; polls never overlap; `stop()` sends the acknowledgements still owed, and a handler may await it on its own receiver (it then returns at once, and the poll sends them when it ends); the poll endpoint must be on the transmitter's origin.
 
 ## API summary
 
@@ -200,7 +204,7 @@ await caep.start({ catchUp: true });                    // discover, create or r
 | `subject` | `{ subIdFormats: ['iss_sub', 'opaque'] }`; `false` asks for none |
 | `display` | — |
 | `classId` | — (the registered application's identifier, sent as `class_id`) |
-| `key`, `keyStore`, `alg` | a new non-extractable `ES256` key in memory |
+| `key`, `keyStore`, `alg` | a new non-extractable `ES256` key in memory; `alg` is one of `CLIENT_KEY_ALGS` |
 | `requireBoundTokens` | `true` |
 | `useInstanceId`, `instanceStore` | `false`, memory |
 | `hashMethod` | `'sha-256'` (or `'sha-512'`) |

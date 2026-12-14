@@ -6,8 +6,10 @@
 // the signature checked with node's crypto, and the interaction hash (RFC 9635 section 4.2.3) computed
 // here too: a base built by the same function on both sides verifies perfectly and interoperates with
 // nobody.
-import { createHash, createPublicKey, randomUUID, verify as nodeVerify } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { CLIENT_KEY_ALGS } from '../src/keys.js';
+import { verifySignatureBytes } from '../src/jws.js';
 
 const now = () => Math.floor(Date.now() / 1000);
 const rnd = () => randomUUID().replaceAll('-', '');
@@ -36,25 +38,19 @@ function splitDictionary(text) {
   return out;
 }
 
-const VERIFY_ALGS = {
-  ES256: (data, key, sig) => nodeVerify('sha256', data, { key, dsaEncoding: 'ieee-p1363' }, sig),
-  ES384: (data, key, sig) => nodeVerify('sha384', data, { key, dsaEncoding: 'ieee-p1363' }, sig),
-  RS256: (data, key, sig) => nodeVerify('sha256', data, key, sig),
-  PS256: (data, key, sig) => nodeVerify('sha256', data, { key, padding: 6, saltLength: 32 }, sig),
-};
-
 export async function createStubAS(opts = {}) {
-  const { issuer = 'https://as.test', tokenTtl = 3600, metadataOverride = {} } = opts;
+  // idTokenSigner: a test signer (test/support/test-signers.js) for the id_token assertions, in place of RS256.
+  const { issuer = 'https://as.test', tokenTtl = 3600, metadataOverride = {}, idTokenSigner } = opts;
   const grantEndpoint = `${issuer}/gnap`;
   const { privateKey, publicKey } = await generateKeyPair('RS256');
   const kid = 'as-k1';
-  const jwks = { keys: [{ ...(await exportJWK(publicKey)), kid, alg: 'RS256', use: 'sig' }] };
+  const jwks = { keys: [{ ...(await exportJWK(publicKey)), kid, alg: 'RS256', use: 'sig' }, ...(idTokenSigner ? [idTokenSigner.jwk] : [])] };
 
   const state = {
     grants: new Map(), tokens: new Map(), manage: new Map(), nonces: new Set(), streams: new Map(),
     registered: new Map(), productMode: false, trusted: false, denyNext: false, issueBearer: false, tooFastOnce: false,
     subjectFormats: true, idTokenSub: undefined, lastGrantRequest: null, lastSignature: null, grantRequests: 0,
-    rotations: 0, revokedGrants: [], revokedTokens: [], lastPoll: null, streamLimit: null, instanceIds: new Map(),
+    rotations: 0, revokedGrants: [], revokedTokens: [], lastPoll: null, streamLimit: null, instanceIds: new Map(), signatureAlgs: [],
   };
 
   const metadata = {
@@ -82,7 +78,7 @@ export async function createStubAS(opts = {}) {
    * Verifies the request's HTTP message signature against `jwk`. Answers an error string or ''.
    * @param {{ method: string, url: string, headers: Headers, body: string|undefined }} req
    */
-  function verifySignature(req, jwk, { requireAuthorization = false } = {}) {
+  async function verifySignature(req, jwk, { requireAuthorization = false } = {}) {
     const input = req.headers.get('signature-input');
     const sigHeader = req.headers.get('signature');
     if (!input || !sigHeader) return 'unsigned';
@@ -117,12 +113,10 @@ export async function createStubAS(opts = {}) {
     const signature = Buffer.from(String(sigs[label] ?? '').replace(/^:|:$/g, ''), 'base64');
     const alg = jwk.alg ?? 'ES256';
     if (params.keyid !== jwk.kid) return 'keyid does not name the key';
-    let ok = false;
-    try {
-      ok = VERIFY_ALGS[alg](Buffer.from(lines.join('\n')), createPublicKey({ key: jwk, format: 'jwk' }), signature);
-    } catch {
-      ok = false;
-    }
+    // The library's own verifier, so every client key algorithm (post-quantum and composite included) is checked.
+    if (!(opts.acceptedKeyAlgs ?? CLIENT_KEY_ALGS).includes(alg)) return `alg ${alg} not accepted`;
+    const ok = await verifySignatureBytes(alg, jwk, Buffer.from(lines.join('\n')), signature);
+    state.signatureAlgs.push(alg);
     return ok ? '' : 'bad signature';
   }
 
@@ -130,6 +124,13 @@ export async function createStubAS(opts = {}) {
     b64u(createHash(method === 'sha-512' ? 'sha512' : 'sha256').update([clientNonce, serverNonce, ref, grantEndpoint].join('\n')).digest());
 
   async function idToken(sub, extra = {}) {
+    if (idTokenSigner) {
+      const now = Math.floor(Date.now() / 1000);
+      return idTokenSigner.sign({}, {
+        email: `${sub}@example.com`, email_verified: true, preferred_username: sub, name: `User ${sub}`, ...extra,
+        iss: issuer, sub: state.idTokenSub ?? sub, aud: 'demo-client', iat: now, exp: now + 300,
+      });
+    }
     return new SignJWT({ email: `${sub}@example.com`, email_verified: true, preferred_username: sub, name: `User ${sub}`, ...extra })
       .setProtectedHeader({ alg: 'RS256', kid }).setIssuer(issuer).setSubject(state.idTokenSub ?? sub)
       .setAudience('demo-client').setIssuedAt().setExpirationTime('5m').sign(privateKey);
@@ -171,13 +172,13 @@ export async function createStubAS(opts = {}) {
   }
 
   /** Authenticates a token presented at the RS or the SSF transmitter. */
-  function resourceAuth(req) {
+  async function resourceAuth(req) {
     const [scheme, value] = (req.headers.get('authorization') ?? '').split(' ');
     if (!/^gnap$/i.test(scheme ?? '')) return { error: 'invalid_token' };
     const token = state.tokens.get(value);
     if (!token) return { error: 'invalid_token' };
     if (!token.bearer) {
-      const problem = verifySignature(req, token.jwk, { requireAuthorization: true });
+      const problem = await verifySignature(req, token.jwk, { requireAuthorization: true });
       if (problem) return { error: 'invalid_proof', problem };
     }
     return { token };
@@ -198,7 +199,7 @@ export async function createStubAS(opts = {}) {
     const p = u.pathname;
 
     if (u.origin === 'https://rs.test') {
-      const auth = resourceAuth(req);
+      const auth = await resourceAuth(req);
       if (auth.error) return new Response(null, { status: 401, headers: { 'www-authenticate': `GNAP as_uri="${grantEndpoint}"`, 'x-problem': auth.problem ?? auth.error } });
       return json({ ok: true, sub: auth.token.grantId && state.grants.get(auth.token.grantId)?.sub, method, echoed: data });
     }
@@ -227,7 +228,7 @@ export async function createStubAS(opts = {}) {
         instanceId = `inst-${thumb.slice(0, 10)}`;
         state.instanceIds.set(instanceId, jwk);
       }
-      const problem = verifySignature(req, jwk);
+      const problem = await verifySignature(req, jwk);
       if (problem) return gnapError('invalid_client', 401, { problem });
       const access = data.access_token?.access;
       if (!Array.isArray(access) || !access.length) return gnapError('invalid_request');
@@ -257,7 +258,7 @@ export async function createStubAS(opts = {}) {
       if (!grant || grant.status === 'revoked') return gnapError('invalid_continuation', 401);
       const [scheme, value] = (headers.get('authorization') ?? '').split(' ');
       if (scheme !== 'GNAP' || value !== grant.continueToken) return gnapError('invalid_continuation', 401);
-      const problem = verifySignature(req, grant.jwk, { requireAuthorization: true });
+      const problem = await verifySignature(req, grant.jwk, { requireAuthorization: true });
       if (problem) return gnapError('invalid_client', 401, { problem });
       if (method === 'DELETE') {
         grant.status = 'revoked';
@@ -298,7 +299,7 @@ export async function createStubAS(opts = {}) {
       if (!token) return gnapError('invalid_rotation', 401);
       const [scheme, value] = (headers.get('authorization') ?? '').split(' ');
       if (scheme !== 'GNAP' || value !== token.mgmt) return gnapError('invalid_rotation', 401);
-      const problem = verifySignature(req, token.jwk, { requireAuthorization: true });
+      const problem = await verifySignature(req, token.jwk, { requireAuthorization: true });
       if (problem) return gnapError('invalid_client', 401, { problem });
       state.manage.delete(mgmt[1]);
       state.tokens.delete(token.value);
@@ -312,7 +313,7 @@ export async function createStubAS(opts = {}) {
     }
 
     if (p.startsWith('/ssf/')) {
-      const auth = resourceAuth(req);
+      const auth = await resourceAuth(req);
       if (auth.error) return json({ err: 'invalid_token', description: auth.problem ?? auth.error }, 401, { 'www-authenticate': `GNAP as_uri="${grantEndpoint}"` });
       if (p === '/ssf/stream' && method === 'POST') {
         if (state.streamLimit != null && state.streams.size >= state.streamLimit) return json({ err: 'access_denied' }, 403);
