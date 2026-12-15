@@ -258,9 +258,9 @@ const rightsOf = (grant) => (grant?.access ?? []).map((r) => (typeof r === 'stri
 const canWrite = (grant) => rightsOf(grant).includes('ssf.manage');
 const canRead = (grant) => canWrite(grant) || rightsOf(grant).includes('ssf.read');
 
-function makeReceiver(getTokenSet, streamId) {
+function makeReceiver(getTokenSet, streamId, key = caep.key) {
   if (config.signals === false) return undefined;
-  return new SSFReceiver({
+  const r = new SSFReceiver({
     transmitterIssuer: config.transmitterIssuer,
     streamId,
     // Every call carries the active account's GNAP token, signed with this browser's key.
@@ -270,9 +270,44 @@ function makeReceiver(getTokenSet, streamId) {
     pollIntervalMs: 5000,
     handlers: handlers(getTokenSet),
   });
+  // A 401 stops the receiver's polling; what it means for the account is decided here.
+  r.onUnauthorized((err, { consecutive }) => tokenRefused(key, getTokenSet, { receiver: r, consecutive, err }));
+  return r;
 }
 
-async function startCaep(account, getTokenSet) {
+/**
+ * The transmitter refused this account's token with 401. The receiver has stopped polling with it. A token
+ * that merely expired can be rotated; one that was revoked, or whose grant ended (revoking the person's sign-on
+ * session at the AS ends the grants approved on it), cannot. So: one rotation, then poll again (or start
+ * again, when the refusal came while starting). If the rotation is refused, or the new token is refused too,
+ * the grant is over here as well: the account is ended, its token discarded, and the person asked to sign in
+ * again. Never a loop: this page used to poll every 5 s with a revoked token until it was closed (#69).
+ * @returns {Promise<void>}
+ */
+async function tokenRefused(key, getTokenSet, { receiver, consecutive = 1, err, restart } = {}) {
+  if (caep.key !== key || accounts.get(key)?.status !== 'signed-in') return;
+  // A receiver this tab has already replaced is stopped and left alone.
+  if (receiver && caep.receiver && caep.receiver !== receiver) return;
+  if (consecutive === 1) {
+    let rotated = false;
+    try {
+      await getTokenSet({ forceRefresh: true });
+      rotated = true;
+    } catch { /* the rotation was refused too: the grant is over */ }
+    if (rotated) {
+      if (caep.key !== key) return;
+      if (restart) await restart();
+      else receiver?.resume();
+      return;
+    }
+  }
+  const why = 'The authorization server no longer accepts this grant: it was revoked or has ended. Sign in again.';
+  log({ account: key, name: 'transmitter refused the token', action: `HTTP 401 from the transmitter (${describe(err)}): grant ended; its cached token discarded.` });
+  await accounts.end(key, why).catch((e) => { ui.error = `Could not end ${labelOf(accounts.get(key))}: ${describe(e)}`; });
+  render();
+}
+
+async function startCaep(account, getTokenSet, { retried = false } = {}) {
   const key = account.key;
   // Off before the missing-rights note, which is only for a grant that was allowed to ask.
   if (config.signals === false) {
@@ -331,6 +366,14 @@ async function startCaep(account, getTokenSet) {
     }
     caep.state = { status: 'connected', streamStatus: r.stream.status ?? 'enabled', write };
   } catch (err) {
+    if (caep.key === key && err?.status === 401) {
+      // Refused while starting (a token revoked while this page was closed): the same decision as a refused poll.
+      caep.state = { status: 'connecting' };
+      await tokenRefused(key, getTokenSet, {
+        consecutive: retried ? 2 : 1, err, restart: () => startCaep(account, getTokenSet, { retried: true }),
+      });
+      return;
+    }
     if (caep.key === key) caep.state = { status: 'error', error: `Could not read the stream: ${describe(err)}` };
   } finally {
     render();
