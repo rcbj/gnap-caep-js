@@ -61,7 +61,14 @@ const caep = new SSFReceiver({
 caep
   .onSessionRevoked(() => signOutLocally('Your grant was revoked.'))
   .onTokenClaimsChange(() => tokens.rotate('user'))
-  .onError((err, ctx) => console.warn('CAEP', ctx.phase, err.message));
+  .onError((err, ctx) => console.warn('CAEP', ctx.phase, err.message))
+  // A 401: polling has stopped. Rotate once and resume, or the grant is over.
+  .onUnauthorized(async (err, { consecutive }) => {
+    if (consecutive === 1) {
+      try { await tokens.rotate('user'); caep.resume(); return; } catch { /* refused: the grant ended */ }
+    }
+    await signOutLocally('Your grant was revoked.');
+  });
 await caep.start({ catchUp: true });
 ```
 

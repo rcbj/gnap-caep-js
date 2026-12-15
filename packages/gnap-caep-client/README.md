@@ -167,10 +167,18 @@ caep
   .onSessionEstablished(async (evt) => {})
   .onSessionPresented(async (evt) => {})
   .onRiskLevelChange(async (evt) => { /* evt.payload.current_level */ })
-  .onError((err, ctx) => console.warn(ctx.phase, err));
+  .onError((err, ctx) => console.warn(ctx.phase, err))
+  .onUnauthorized(async (err, { consecutive }) => {      // the transmitter answered 401: polling has stopped
+    if (consecutive === 1) {
+      try { await tokens.rotate('user'); caep.resume(); return; } catch { /* rotation refused too */ }
+    }
+    signOutLocally('Your grant was revoked or has ended.');
+  });
 
 await caep.start({ catchUp: true });                    // discover, create or reuse the stream, poll
 ```
+
+**A 401 stops polling.** When the transmitter answers a poll with 401, the token is no longer accepted: it was revoked, it expired, or its grant ended (on iya-sts, revoking a person's sign-on session ends the grants approved on it). The receiver stops polling at once, never sends that token again by itself, and calls `onUnauthorized(fn)` (or `handlers.unauthorized`) with the error and `{ consecutive }`, the number of polls in a row refused since the last one that succeeded; the error also reaches `onError` with `phase: 'poll'` and `unauthorized: true`. Rotate the token and call `resume()`, or, when the rotation is refused or `consecutive` is more than 1, treat the grant as ended. **Any other failed poll backs off**: the next is after twice `pollIntervalMs`, then four times, up to `maxPollBackoffMs` (default 60000), and `onError`'s context carries `retryInMs`; a poll that succeeds goes back to the interval.
 
 **A GNAP web application's stream belongs to the application.** On iya-sts the access token's rights must include `ssf.read` (read, list, poll) or `ssf.manage` (also create, change, delete, verify), the application must declare them in `oauthAllowedScope`, and the stream hears only about people who approved a grant to the application. So one stream serves every account; route each event with `accounts.accountsForSubject(evt.subject)`.
 
