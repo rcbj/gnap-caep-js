@@ -69,7 +69,7 @@ Try it: revoke the grant on your iya-sts portal (**Your account → GNAP grants*
 
 ## Several accounts
 
-Each tab has one active account; the others stay signed in, dormant. **Sign out** revokes that account's grant only. A dormant account's grant can still be ended by a CAEP event the active account's poll receives.
+Each tab has one active account; the others stay signed in, dormant. **Sign out** revokes that account's grant only. A dormant account's grant can still be ended by a CAEP event the active account's poll receives. If the transmitter refuses the active account's token with 401 (its grant was revoked, for example by revoking the person's sign-on session at iya-sts), the page stops polling, rotates the token once and polls again; if the rotation or the new token is refused, the account is shown as ended, its token discarded, with **Sign in again**.
 
 ## The server
 

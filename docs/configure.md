@@ -218,11 +218,14 @@ const receiver = new SSFReceiver({
 | `streamId` | — | Use an existing stream; keep it (for example in `localStorage`) to catch up on what was queued meanwhile. |
 | `eventsRequested` | every CAEP type | The event types a new stream asks for. |
 | `pollIntervalMs`, `maxEvents` | `5000`, `25` | Polling. |
+| `maxPollBackoffMs` | `60000` | A failed poll (other than 401) is retried after twice the interval, then four times, up to this. A success goes back to the interval. |
 | `maxDeliveryAttempts` | `5` | Redeliveries of a SET whose handler threw, before it is acknowledged anyway. |
 | `maxSetAgeSec` | `0` (none) | Refuse SETs older than this. |
 | `onEventReceived` | `logEventReceived` | Runs for every event before the typed handlers; `null` turns it off. |
 | `trustedPollOrigins` | — | Origins besides the transmitter's that the poll endpoint may be on. |
 | `deleteOnPageHide` | `false` | Delete the stream when the page unloads for good. |
+
+**A 401 from the transmitter stops polling.** The token is no longer accepted: revoked, expired, or its grant ended. The receiver never sends it again by itself and calls `onUnauthorized((err, { consecutive }) => …)`, also accepted as `handlers.unauthorized`. Rotate the token (`tokens.rotate()`, or `getTokenSet({ forceRefresh: true })` from `AccountManager`) and call `receiver.resume()`; when the rotation is refused, or `consecutive` is more than 1 (the new token was refused too), end the account (`accounts.end(key, reason)`) and ask the person to sign in again. The demo does exactly that.
 
 **With a GNAP token, the stream belongs to the application** and, on iya-sts, hears about everybody who approved a grant to it. Route each event with `accounts.accountsForSubject(evt.subject)`. A revoked grant arrives as `session-revoked` whose session is `gnap-grant:<id>`; a revoked token, `gnap-token:<jti>`. Each account's `sid` holds both, so it matches.
 
