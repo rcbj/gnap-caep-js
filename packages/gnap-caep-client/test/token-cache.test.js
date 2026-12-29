@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   AccountManager, CacheStore, CAEP, clearDiscoveryCache, GNAPClient, GNAPClientError, GNAPError, GrantSet,
   DEFAULT_ENDING_EVENTS, IndexedDBCacheKeyProvider, MemoryTokenStore, RandomCacheKeyProvider, REVOKING_EVENTS, RISC, StaticCacheKeyProvider,
-  SSFReceiver, Subject, TokenManager, TransactionStore, WebStorageTokenStore,
+  IndexedDBTokenStore, SSFReceiver, Subject, TokenManager, TransactionStore, WebStorageTokenStore,
 } from '../src/index.js';
 import { resetPlaintextWarning } from '../src/cache.js';
 import { withLock } from '../src/util.js';
@@ -812,6 +812,45 @@ describe('review fixes', () => {
     await held;
     await cache.get('k');
     assert.notEqual(backing.get(slot).version, v0, 'written back once the lock is free');
+  });
+
+  it('IndexedDBTokenStore rejects when a transaction aborts, rather than waiting for ever', async () => {
+    // An IndexedDB whose every transaction aborts (quota exceeded, the database closed under it).
+    const aborting = {
+      open() {
+        const req = {};
+        queueMicrotask(() => {
+          req.result = {
+            close() {},
+            transaction() {
+              const tx = { error: new Error('QuotaExceededError') };
+              const later = () => queueMicrotask(() => tx.onabort?.());
+              tx.objectStore = () => ({
+                get() { later(); return {}; },
+                put() { later(); return {}; },
+                delete() { later(); return {}; },
+              });
+              return tx;
+            },
+          };
+          req.onupgradeneeded?.();
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+    const saved = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    Object.defineProperty(globalThis, 'indexedDB', { value: aborting, configurable: true, writable: true });
+    try {
+      const store = new IndexedDBTokenStore({ database: 'aborts' });
+      const within = (p) => Promise.race([p, new Promise((_, reject) => setTimeout(() => reject(new Error('still waiting')), 500))]);
+      for (const call of [() => store.compareAndSet('k', 'AAAAAAAAAAAAAAAA.1', { v: 1 }), () => store.get('k'), () => store.set('k', {}), () => store.delete('k')]) {
+        await assert.rejects(within(call()), /QuotaExceeded/);
+      }
+    } finally {
+      if (saved) Object.defineProperty(globalThis, 'indexedDB', saved);
+      else delete globalThis.indexedDB;
+    }
   });
 
   it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {

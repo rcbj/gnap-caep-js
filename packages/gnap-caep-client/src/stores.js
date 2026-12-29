@@ -156,6 +156,8 @@ export class IndexedDBTokenStore {
         const req = fn(tx.objectStore('tokens'));
         tx.oncomplete = () => resolve(req.result);
         tx.onerror = () => reject(tx.error);
+        // An aborted transaction (quota exceeded, the database closed under it) fires abort, not error.
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
       });
     } finally {
       db.close();
@@ -190,6 +192,7 @@ export class IndexedDBTokenStore {
         };
         tx.oncomplete = () => resolve(done);
         tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
       });
     } finally {
       db.close();
