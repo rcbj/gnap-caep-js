@@ -87,6 +87,16 @@ A store is never keyed by the raw account key or the account list's name. The sl
 
 **Upgrading changes every slot name**, so grants cached by an earlier version are not found: each person signs in once again. The first time `AccountManager.init()` runs, it deletes the account list an earlier version kept in clear and the grants that list names, so no token stays behind in clear.
 
+**A `TokenManager` used on its own is not reached by that clean-up.** With it, the application chose the keys (`tokens.set('user', …)`). An earlier version kept each grant in clear under exactly that key in the store, and there is no account list to find those keys by. After the upgrade, those entries are never read, and the person signs in once again. In a store that persists (`WebStorageTokenStore`, `IndexedDBTokenStore`, or one of the application's own), they also stay where they are, in clear, until the application removes them. To remove them, delete each key the application used, once, on the backing store itself, not through the `TokenManager`, whose slots are hashed now:
+
+```js
+const store = new IndexedDBTokenStore();
+await store.delete('user');                       // the earlier version's entry, kept in clear
+const tokens = new TokenManager(client, { store });
+```
+
+A `MemoryTokenStore` holds nothing across page loads, so it needs nothing.
+
 ## Lifetimes, checked at read
 
 Each entry carries `createdAt` (the sign-in) and `lastUsedAt`. A read finds it expired when `idleTimeout` milliseconds have passed since `lastUsedAt` (default 24 hours) or `absoluteLifetime` since `createdAt` (default 30 days); `0` turns either off. An expired entry is deleted and reported as no session: `TokenManager` emits `expired`, and `AccountManager` ends the account (status `ended`; `reauthenticate()` signs the person in again). A rotation keeps `createdAt`; a new sign-in starts it again.
