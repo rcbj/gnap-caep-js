@@ -473,15 +473,14 @@ export class AccountManager extends Emitter {
    * @returns {Promise<Account|undefined>}
    */
   async end(key, reason) {
-    return this.#end(key, reason, false);
+    return this.#end(key, reason);
   }
 
-  /** `strict`: a failure to remove the grant is thrown rather than swallowed (security events). */
-  async #end(key, reason, strict) {
+  async #end(key, reason) {
     await this.#load();
     const a = this.#accounts.get(key);
     if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account } = await this.#leave(key, 'ended', { revoke: false, reason, strict });
+    const { account } = await this.#leave(key, 'ended', { revoke: false, reason });
     if (this.#activating !== key) await this.#afterLeaving(key);
     this.emit('ended', account, reason);
     this.emit('change');
@@ -562,7 +561,7 @@ export class AccountManager extends Emitter {
     const ended = [];
     for (const a of targets) {
       const reason = evt.reasonUser?.en ?? `Ended by a ${evt.name ?? 'security'} event.`;
-      const after = await this.#end(a.key, reason, true);
+      const after = await this.#end(a.key, reason);
       if (after) ended.push(after);
     }
     return ended;
@@ -605,7 +604,12 @@ export class AccountManager extends Emitter {
     return a;
   }
 
-  async #leave(key, status, { revoke, reason, strict = false }) {
+  /**
+   * Removes an account's grant, then records its new status. A grant that cannot be removed (the store
+   * fails) is thrown, never swallowed: the account is not shown as signed out or ended while its grant is
+   * still cached.
+   */
+  async #leave(key, status, { revoke, reason }) {
     await this.#load();
     const a = this.#mustGet(key);
     let cached;
@@ -618,8 +622,7 @@ export class AccountManager extends Emitter {
     if (cached && this.#opts.onLeave) {
       await Promise.resolve(this.#opts.onLeave(this.get(key), { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) })).catch(() => {});
     }
-    if (strict) await this.#tokens.delete(key, { revoke });
-    else await this.#tokens.delete(key, { revoke }).catch(() => {});
+    await this.#tokens.delete(key, { revoke });
     await this.#mutate(() => {
       this.#setStatus(key, status);
       const x = this.#accounts.get(key);

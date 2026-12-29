@@ -904,6 +904,35 @@ describe('review fixes', () => {
     }
   });
 
+  it('signOut and end reject when the grant cannot be removed, and leave the account signed in', async () => {
+    const w = await stubWorld();
+    try {
+      const backing = new MemoryTokenStore();
+      let failDeletes = false;
+      const store = {
+        get: (k) => backing.get(k), set: (k, v) => backing.set(k, v),
+        compareAndSet: (k, e, v) => backing.compareAndSet(k, e, v),
+        delete: (k) => {
+          if (failDeletes) throw new Error('store unavailable');
+          backing.delete(k);
+        },
+        defaultCacheKeyProvider: backing.defaultCacheKeyProvider,
+      };
+      const m = await (await w.manager(store)).init();
+      const alice = await w.add(m, 'alice');
+      failDeletes = true;
+      await assert.rejects(m.signOut(alice.key, { revoke: false }), /store unavailable/);
+      await assert.rejects(m.end(alice.key, 'ended'), /store unavailable/);
+      await m.init();
+      assert.equal(m.get(alice.key).status, 'signed-in', 'not shown as signed out while its grant is still cached');
+      failDeletes = false;
+      await m.signOut(alice.key, { revoke: false });
+      assert.equal(m.get(alice.key).status, 'signed-out');
+    } finally {
+      w.close();
+    }
+  });
+
   it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {
     const w = await stubWorld();
     try {
