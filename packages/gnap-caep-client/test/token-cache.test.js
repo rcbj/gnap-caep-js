@@ -628,6 +628,41 @@ describe('provider failures, unknown key ids, versions, shared keys, eviction', 
   });
 });
 
+describe('pending grants', () => {
+  it('keeps each under a random id of its own, never the finish nonce, and shows the nonce nowhere', async () => {
+    clearDiscoveryCache();
+    const as = await createStubAS();
+    const storage = fakeStorage();
+    const transactions = new TransactionStore({ storage, prefix: 'p:' });
+    for (const transactionKeyProvider of [undefined, new RandomCacheKeyProvider()]) {
+      storage.m.clear();
+      const client = await GNAPClient.discover({
+        grantEndpoint: as.grantEndpoint, finishUri: 'https://app.test/callback', access: ['ssf.read'], fetch: as.fetch,
+        transactionStore: transactions, transactionKeyProvider,
+      });
+      const started = await client.createGrantRequest();
+      const nonce = as.state.lastGrantRequest.interact.finish.nonce;
+      assert.equal(typeof nonce, 'string');
+      const ids = transactions.ids();
+      assert.equal(ids.length, 1);
+      assert.notEqual(ids[0], nonce, 'the pending id is not the nonce');
+      assert.doesNotMatch(ids[0], new RegExp(nonce.slice(0, 12)));
+      assert.match(ids[0], /^[A-Za-z0-9_-]{43}$/, '32 random bytes, base64url');
+      const shown = [JSON.stringify(started), String(started.url), inspect(started, { depth: 10 }), JSON.stringify(client.config),
+        inspect(client, { depth: 10 }), String(client), JSON.stringify(transactions), inspect(transactions), String(transactions),
+        JSON.stringify(client.securityFeatures)];
+      for (const out of shown) assert.ok(!out.includes(nonce), out.slice(0, 200));
+      if (transactionKeyProvider) {
+        assert.ok(!JSON.stringify([...storage.m]).includes(nonce), 'sealed where it is stored');
+      }
+      // The finish still completes by the hash, whatever the id.
+      const grant = await client.callback(as.approve(started.url, 'alice'));
+      assert.equal(grant.claims.sub, 'alice');
+      assert.equal(transactions.ids().length, 0, 'single use');
+    }
+  });
+});
+
 describe('redaction', () => {
   it('leaves every token out of a GrantSet\'s toString and util.inspect, and keeps toJSON as it was', () => {
     const ts = grant();

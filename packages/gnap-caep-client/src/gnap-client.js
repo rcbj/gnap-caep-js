@@ -1,5 +1,6 @@
 import { createRemoteJWKSet, customFetch, errors as joseErrors } from 'jose';
 import { ASYMMETRIC_JWS_ALGS } from './algs.js';
+import { IndexedDBCacheKeyProvider, openRecord, sealRecord } from './cache.js';
 import { verifyJwt } from './jws.js';
 import { discoverGrantServer, discoverOpenIdProvider, validateGrantServerMetadata } from './discovery.js';
 import { GNAPClientError, GNAPError, ValidationError } from './errors.js';
@@ -64,6 +65,10 @@ const PROFILE_CLAIMS = ['name', 'given_name', 'family_name', 'preferred_username
  *           Verify an `id_token` subject assertion against this issuer's keys. Without it, an assertion is
  *           kept as received and never decoded.
  * @property {TransactionStore} [transactionStore]  Where pending grants wait for the callback (default sessionStorage).
+ *           Each is kept under a random id of its own, sealed with `transactionKeyProvider`.
+ * @property {import('./cache.js').CacheKeyProvider} [transactionKeyProvider]  The key pending grants are sealed with.
+ *           Default: the non-extractable key `IndexedDBTokenStore` uses, kept in IndexedDB. Where IndexedDB is not
+ *           usable that key would not outlive the redirect, so pending grants are then kept unsealed, as before.
  * @property {number} [transactionTtlSec]       How long a pending grant stays redeemable (default 600).
  * @property {number} [maxWaitSec]              The longest `wait` (section 3.1) the client sleeps for a `too_fast`
  *           continuation before giving up (default 10).
@@ -212,6 +217,26 @@ export class GNAPClient extends Emitter {
     return this;
   }
 
+  /** The provider pending grants are sealed with, or null where its key would not outlive the redirect. */
+  async #transactionKeys() {
+    const p = this.#config.transactionKeyProvider ?? IndexedDBCacheKeyProvider.shared();
+    if (typeof /** @type {any} */ (p).inMemory === 'function' && await /** @type {any} */ (p).inMemory()) return null;
+    return p;
+  }
+
+  async #sealTransaction(id, transaction, createdAt) {
+    const keys = await this.#transactionKeys();
+    if (!keys) return transaction;
+    // createdAt stays outside, for TransactionStore#sweep.
+    return sealRecord(keys, 'gnap-caep-client:transaction', id, transaction, { createdAt });
+  }
+
+  async #openTransaction(id, raw) {
+    if (raw?.v !== 1) return raw;
+    const keys = await this.#transactionKeys();
+    return keys ? openRecord(keys, 'gnap-caep-client:transaction', id, raw) : undefined;
+  }
+
   #requireInit() {
     if (!this.metadata || !this.key) throw new GNAPClientError('Client not initialised; call init() or GNAPClient.discover()');
   }
@@ -289,7 +314,10 @@ export class GNAPClient extends Emitter {
         throw new ValidationError('The AS did not return its interaction finish nonce (interact.finish)', { code: 'invalid_grant_response' });
       }
       const cont = this.#checkContinue(answer.continue);
-      c.transactionStore.set(nonce, {
+      // The pending id is a random value of its own, never the nonce the interaction hash is made with.
+      const id = randomToken(32);
+      const createdAt = Date.now();
+      c.transactionStore.set(id, await this.#sealTransaction(id, {
         clientNonce: nonce,
         serverNonce: answer.interact.finish,
         hashMethod: c.hashMethod,
@@ -299,8 +327,8 @@ export class GNAPClient extends Emitter {
         expectedSub: opts.expectedSub,
         context: opts.context,
         bearerAllowed: !c.requireBoundTokens,
-        createdAt: Date.now(),
-      });
+        createdAt,
+      }, createdAt));
       return { url: redirect, context: opts.context };
     }
     if (answer?.access_token) {
@@ -352,7 +380,7 @@ export class GNAPClient extends Emitter {
     let id;
     let transaction;
     for (const candidate of c.transactionStore.ids()) {
-      const t = c.transactionStore.peek(candidate);
+      const t = await this.#openTransaction(candidate, c.transactionStore.peek(candidate));
       if (!t?.clientNonce || !t.serverNonce) continue;
       const expected = await interactionHash(t.clientNonce, t.serverNonce, interactRef, t.grantEndpoint, t.hashMethod);
       if (await timingSafeEqual(hash, expected)) {

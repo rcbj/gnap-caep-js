@@ -312,6 +312,45 @@ function fromBase64url(s) {
   return out;
 }
 
+/**
+ * Seals one record the way a cache entry is sealed (AES-256-GCM, fresh nonce, AAD binding the namespace,
+ * the id and the key id), for state kept outside a CacheStore: a pending grant between the redirect to
+ * the AS and the finish. `clear` members stay outside the ciphertext. @internal
+ * @param {CacheKeyProvider} provider
+ * @param {string} namespace
+ * @param {string} id
+ * @param {any} value
+ * @param {Record<string, any>} [clear]
+ */
+export async function sealRecord(provider, namespace, id, value, clear = {}) {
+  const { kid, key } = await provider.current();
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad(AAD_LABEL, namespace, id, kid) },
+    key, encoder.encode(JSON.stringify(value)));
+  return { ...clear, v: 1, kid, nonce: base64url(nonce), ct: base64url(ct) };
+}
+
+/**
+ * Opens a record `sealRecord()` made; undefined when it is not one, or cannot be opened. @internal
+ * @param {CacheKeyProvider} provider
+ * @param {string} namespace
+ * @param {string} id
+ * @param {any} raw
+ */
+export async function openRecord(provider, namespace, id, raw) {
+  if (!raw || raw.v !== 1 || typeof raw.kid !== 'string' || typeof raw.nonce !== 'string' || typeof raw.ct !== 'string') return undefined;
+  try {
+    const key = await provider.byId(raw.kid);
+    if (!key) return undefined;
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: fromBase64url(raw.nonce), additionalData: aad(AAD_LABEL, namespace, id, raw.kid) },
+      key, fromBase64url(raw.ct));
+    return JSON.parse(decoder.decode(pt));
+  } catch {
+    // Not openable here (altered, another key, a provider that failed): the pending grant is not ours.
+    return undefined;
+  }
+}
+
 /** Warned once per page (or process): an application store holds its entries unencrypted. */
 let warnedPlaintext = false;
 

@@ -209,7 +209,7 @@ export class IndexedDBTokenStore {
 
 /**
  * Grant transactions (the client nonce, the server nonce, the continuation) between the redirect to the AS and the
- * callback. Keyed by the client nonce; `take()` removes the entry as it reads it, so each transaction — and
+ * callback, sealed by `GNAPClient` where it can. Keyed by a random id of its own; `take()` removes the entry as it reads it, so each transaction — and
  * therefore each authorization response — can be used exactly once.
  *
  * Uses sessionStorage when present (per tab, cleared when the tab closes, survives the round trip to
@@ -280,6 +280,10 @@ export class TransactionStore {
       return undefined;
     }
   }
+
+  toString() { return '[TransactionStore]'; }
+  toJSON() { return '[TransactionStore]'; }
+  [INSPECT]() { return '[TransactionStore]'; }
 
   /**
    * Removes transactions older than `maxAgeMs` (abandoned sign-ins).

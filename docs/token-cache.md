@@ -16,6 +16,7 @@ title: The token cache
 | Encrypted entries, library stores | **On.** `MemoryTokenStore`: a non-extractable AES-256-GCM key generated for that store, in memory. `IndexedDBTokenStore`, `WebStorageTokenStore`: a non-extractable key kept in IndexedDB, or in memory where IndexedDB is missing or fails | `cacheKeyProvider` replaces it |
 | Encrypted entries, a store of the application's own | **Off**: kept unencrypted as before, with one console warning naming `cacheKeyProvider` | `cacheKeyProvider` |
 | Hashed slot names | **On** | — |
+| Pending grants sealed, under a random id of their own | **On** where IndexedDB works; unsealed as before where it does not | `transactionKeyProvider` (on `GNAPClient`) |
 | Idle timeout | **24 hours** | `idleTimeout` (milliseconds, `0` = off) |
 | Absolute lifetime | **30 days** after sign-in | `absoluteLifetime` (milliseconds, `0` = off) |
 | Single-flight rotation, compare-and-set write-back | **On** | — |
@@ -121,6 +122,10 @@ const detach = accounts.attachReceiver(receiver);                       // DEFAU
 | CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | **no**: only when named in `endOn` | the person's accounts (the next use signs in again) |
 
 `DEFAULT_ENDING_EVENTS` is the default list and `REVOKING_EVENTS` every event it can act on. An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` ends the accounts any event names, for a SET received another way. Nothing is attached unless the application calls `attachReceiver()`.
+
+## Pending grants
+
+Between the redirect to the AS and the finish, `GNAPClient` keeps each pending grant in its `transactionStore` (sessionStorage by default). The pending id is a random value of its own (32 bytes, base64url). The pending grant is sealed the same way as a cache entry, with `transactionKeyProvider`. By default that is the non-extractable key kept in IndexedDB. Where IndexedDB is not usable, that key would not survive the redirect, so the pending grant is kept unsealed, as before. The finish is still recognised by its interaction hash, and each pending grant is single use.
 
 ## Redaction
 
