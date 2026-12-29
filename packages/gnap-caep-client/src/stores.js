@@ -6,13 +6,14 @@ import { IndexedDBCacheKeyProvider, RandomCacheKeyProvider } from './cache.js';
  * Token store interface (async or sync methods). `TokenManager` and `AccountManager` keep in it the
  * envelopes `CacheStore` makes (docs/token-cache.md), at slots named by an HMAC of the account key.
  * `compareAndSet` is optional: it replaces the value at `key` only if the value held there has
- * `version === expectedVersion`, atomically, and says whether it did. Without it the library reads,
+ * `version === expectedVersion` (a string: a random generation and a counter), atomically, and says
+ * whether it did. Without it the library reads,
  * checks and writes.
  * @typedef {object} TokenStore
  * @property {(key: string) => Promise<object|undefined>|object|undefined} get
  * @property {(key: string, value: object) => Promise<void>|void} set
  * @property {(key: string) => Promise<void>|void} delete
- * @property {(key: string, expectedVersion: number, value: object) => Promise<boolean>|boolean} [compareAndSet]
+ * @property {(key: string, expectedVersion: string, value: object) => Promise<boolean>|boolean} [compareAndSet]
  */
 
 /** @typedef {Record<string, any>} StoredTokens  A token set as a store keeps it (`GrantSet#serialize()`). */
@@ -21,7 +22,7 @@ const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 
 /** The version of a held value, as compareAndSet compares it. */
 function versionOf(held) {
-  return held && typeof held === 'object' && typeof held.version === 'number' ? held.version : undefined;
+  return held && typeof held === 'object' && held.version !== undefined ? held.version : undefined;
 }
 
 /**
@@ -44,7 +45,7 @@ export class MemoryTokenStore {
 
   /**
    * Replaces the value at key only if the one held is at `expectedVersion`. Synchronous, so atomic.
-   * @param {string} key @param {number} expectedVersion @param {StoredTokens} value
+   * @param {string} key @param {string} expectedVersion @param {StoredTokens} value
    * @returns {boolean}
    */
   compareAndSet(key, expectedVersion, value) {
@@ -98,7 +99,7 @@ export class WebStorageTokenStore {
   /**
    * Replaces the value at key only if the one held is at `expectedVersion`. Web Storage is synchronous
    * within a page, and the library's writers hold a Web Lock across tabs.
-   * @param {string} key @param {number} expectedVersion @param {StoredTokens} value
+   * @param {string} key @param {string} expectedVersion @param {StoredTokens} value
    * @returns {boolean}
    */
   compareAndSet(key, expectedVersion, value) {
@@ -171,7 +172,7 @@ export class IndexedDBTokenStore {
   /**
    * Replaces the value at key only if the one held is at `expectedVersion`, in one readwrite
    * transaction: atomic across every tab of this origin.
-   * @param {string} key @param {number} expectedVersion @param {StoredTokens} value
+   * @param {string} key @param {string} expectedVersion @param {StoredTokens} value
    * @returns {Promise<boolean>}
    */
   async compareAndSet(key, expectedVersion, value) {

@@ -5,6 +5,7 @@
 // non-extractable key of their own, and a store an application supplies is encrypted only when the
 // application gives it a `cacheKeyProvider`. See docs/token-cache.md.
 
+import { GNAPClientError } from './errors.js';
 import { base64url, randomToken } from './util.js';
 
 const encoder = new TextEncoder();
@@ -13,6 +14,8 @@ const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 const AAD_LABEL = 'iya-token-cache/v1';
 const MINUTE = 60_000;
 const DAY = 86_400_000;
+/** What #open answers for an entry under a key id this provider does not know. */
+const MISS = Symbol('miss');
 
 /** Default `idleTimeout`: 24 hours, in milliseconds. */
 export const DEFAULT_IDLE_TIMEOUT = DAY;
@@ -371,7 +374,11 @@ export class CacheStore {
   async slot(id) {
     const data = encoder.encode(`${this.#namespace}\n${id}`);
     if (!this.#keys) return base64url(await crypto.subtle.digest('SHA-256', data));
-    return base64url(await crypto.subtle.sign('HMAC', await this.#keys.indexKey(), data));
+    try {
+      return base64url(await crypto.subtle.sign('HMAC', await this.#keys.indexKey(), data));
+    } catch (err) {
+      throw providerError(err);
+    }
   }
 
   /**
@@ -380,17 +387,23 @@ export class CacheStore {
    * back at most once a minute, by compare-and-set.
    * @param {string} id
    * @param {{ lifetimes?: boolean }} [opts]
-   * @returns {Promise<{ value: any, version: number, createdAt: number, lastUsedAt: number }|{ expired: true }|undefined>}
+   * An entry under a key id the provider does not know is kept and read as undefined (during a rolling
+   * rotation another page may know it). A provider that fails makes the read throw
+   * (`cache_key_unavailable`) and keeps the entry. Only a malformed or unauthentic entry is deleted.
+   * @returns {Promise<{ value: any, version: string, createdAt: number, lastUsedAt: number }|{ expired: true }|undefined>}
    */
   async read(id, { lifetimes = true } = {}) {
     const slot = await this.slot(id);
     const raw = await this.#store.get(slot);
     if (raw === undefined || raw === null) return undefined;
-    const entry = await this.#open(slot, raw);
-    if (!entry) {
+    const opened = await this.#open(slot, raw);
+    if (opened === MISS) return undefined; // a key id this instance does not know (yet): kept
+    if (!opened) {
+      // Malformed, or failed authentication: never readable by anybody.
       await this.#store.delete(slot);
       return undefined;
     }
+    const entry = opened;
     if (!lifetimes) return entry;
     const now = this.#now();
     if ((this.#absolute && entry.createdAt + this.#absolute <= now) || (this.#idle && entry.lastUsedAt + this.#idle <= now)) {
@@ -398,8 +411,12 @@ export class CacheStore {
       return { expired: true };
     }
     if (now - entry.lastUsedAt >= MINUTE) {
-      const touched = { ...entry, lastUsedAt: now, version: entry.version + 1 };
-      if (await this.#cas(slot, entry.version, await this.#seal(slot, touched))) return touched;
+      const touched = { ...entry, lastUsedAt: now, version: nextVersion(entry.version) };
+      try {
+        if (await this.#cas(slot, entry.version, await this.#seal(slot, touched))) return touched;
+      } catch {
+        // The write-back is an optimisation: a failure to make it leaves the entry as it was read.
+      }
     }
     return entry;
   }
@@ -415,30 +432,29 @@ export class CacheStore {
   }
 
   /**
-   * Writes a new entry for an id, whatever is there: a new sign-in, so its lifetime starts now.
+   * Writes a new entry for an id, whatever is there: a new sign-in, so its lifetime starts now, in a new
+   * version generation.
    * @param {string} id
    * @param {any} value
    */
   async set(id, value) {
     const slot = await this.slot(id);
     const now = this.#now();
-    const held = await this.#store.get(slot);
-    const version = Math.max(now * 1000, (typeof held?.version === 'number' ? held.version : 0) + 1);
-    await this.#store.set(slot, await this.#seal(slot, { value, version, createdAt: now, lastUsedAt: now }));
+    await this.#store.set(slot, await this.#seal(slot, { value, version: newVersion(), createdAt: now, lastUsedAt: now }));
   }
 
   /**
    * Replaces an id's entry only if it is still at `expectedVersion` (and still there), keeping its
    * `createdAt`. False when somebody else wrote or deleted it meanwhile.
    * @param {string} id
-   * @param {{ version: number, createdAt: number }} expected  The entry as `read()` returned it.
+   * @param {{ version: string, createdAt: number }} expected  The entry as `read()` returned it.
    * @param {any} value
    * @returns {Promise<boolean>}
    */
   async compareAndSet(id, expected, value) {
     const slot = await this.slot(id);
     const now = this.#now();
-    const next = { value, version: expected.version + 1, createdAt: expected.createdAt, lastUsedAt: now };
+    const next = { value, version: nextVersion(expected.version), createdAt: expected.createdAt, lastUsedAt: now };
     return this.#cas(slot, expected.version, await this.#seal(slot, next));
   }
 
@@ -459,13 +475,29 @@ export class CacheStore {
 
   async #seal(slot, entry) {
     if (!this.#keys) return { v: 0, ...entry };
-    const { kid, key } = await this.#keys.current();
+    let kid;
+    let key;
+    try {
+      ({ kid, key } = await this.#keys.current());
+    } catch (err) {
+      throw providerError(err);
+    }
     const nonce = crypto.getRandomValues(new Uint8Array(12));
-    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad(AAD_LABEL, this.#namespace, slot, kid) },
-      key, encoder.encode(JSON.stringify(entry)));
+    let ct;
+    try {
+      ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad(AAD_LABEL, this.#namespace, slot, kid) },
+        key, encoder.encode(JSON.stringify(entry)));
+    } catch (err) {
+      throw providerError(err);
+    }
     return { v: 1, kid, nonce: base64url(nonce), ct: base64url(ct), version: entry.version };
   }
 
+  /**
+   * The entry an envelope holds; `MISS` for a key id the provider does not know; undefined for an
+   * envelope that is malformed or fails authentication (the caller deletes it). Throws when the provider
+   * fails.
+   */
   async #open(slot, raw) {
     if (!raw || typeof raw !== 'object') return undefined;
     let entry;
@@ -473,23 +505,45 @@ export class CacheStore {
       if (raw.v !== 0) return undefined;
       entry = raw;
     } else {
-      if (raw.v !== 1 || typeof raw.kid !== 'string' || typeof raw.nonce !== 'string' || typeof raw.ct !== 'string') return undefined;
+      if (raw.v !== 1 || typeof raw.kid !== 'string' || typeof raw.nonce !== 'string' || typeof raw.ct !== 'string'
+        || !isVersion(raw.version)) return undefined;
+      let nonce;
+      let ct;
       try {
-        const key = await this.#keys.byId(raw.kid);
-        if (!key) return undefined;
-        const nonce = fromBase64url(raw.nonce);
-        if (nonce.length !== 12) return undefined;
-        const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad(AAD_LABEL, this.#namespace, slot, raw.kid) },
-          key, fromBase64url(raw.ct));
+        nonce = fromBase64url(raw.nonce);
+        ct = fromBase64url(raw.ct);
+      } catch {
+        // Not base64url: malformed.
+        return undefined;
+      }
+      if (nonce.length !== 12 || ct.length < 16) return undefined;
+      let key;
+      try {
+        key = await this.#keys.byId(raw.kid);
+      } catch (err) {
+        throw providerError(err);
+      }
+      if (!key) return MISS;
+      let pt;
+      try {
+        pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: nonce, additionalData: aad(AAD_LABEL, this.#namespace, slot, raw.kid) },
+          key, ct);
+      } catch (err) {
+        // OperationError is the authentication tag failing: the entry is not authentic. Anything else
+        // (a provider handing back something that is not an AES-GCM key) is the provider's failure.
+        if (err?.name === 'OperationError') return undefined;
+        throw providerError(err);
+      }
+      try {
         entry = JSON.parse(decoder.decode(pt));
       } catch {
-        // Not authentic, or not ours: read as no entry and deleted by the caller.
+        // Authentic but not ours to read: malformed.
         return undefined;
       }
       // The version outside the ciphertext is what compare-and-set compares; it must be the sealed one.
       if (entry?.version !== raw.version) return undefined;
     }
-    if (typeof entry?.version !== 'number' || typeof entry.createdAt !== 'number' || typeof entry.lastUsedAt !== 'number'
+    if (!isVersion(entry?.version) || typeof entry.createdAt !== 'number' || typeof entry.lastUsedAt !== 'number'
       || !('value' in entry)) return undefined;
     return { value: entry.value, version: entry.version, createdAt: entry.createdAt, lastUsedAt: entry.lastUsedAt };
   }
@@ -497,6 +551,30 @@ export class CacheStore {
   toString() { return '[CacheStore]'; }
   toJSON() { return '[CacheStore]'; }
   [INSPECT]() { return '[CacheStore]'; }
+}
+
+/**
+ * A fresh version: a random generation (96 bits) and a counter. A new entry always starts a new
+ * generation, so a compare-and-set that read an entry since deleted can never match the entry written
+ * after it, whatever the counters.
+ */
+function newVersion() {
+  return `${randomToken(12)}.1`;
+}
+
+/** The next version in the same generation. */
+function nextVersion(version) {
+  const at = version.lastIndexOf('.');
+  return `${version.slice(0, at)}.${Number(version.slice(at + 1)) + 1}`;
+}
+
+function isVersion(v) {
+  return typeof v === 'string' && /^[A-Za-z0-9_-]{16}\.[1-9][0-9]*$/.test(v);
+}
+
+/** A key provider that failed (threw, rejected, gave something that is not a key): never the entry's fault. */
+function providerError(err) {
+  return new GNAPClientError('The token cache\'s key provider failed; the entry is kept', { code: 'cache_key_unavailable', cause: err });
 }
 
 function checkMs(value, name) {

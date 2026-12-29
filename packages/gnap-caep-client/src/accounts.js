@@ -372,11 +372,14 @@ export class AccountManager extends Emitter {
     this.#mustGet(key);
     if (this.#accounts.get(key).status === 'signed-in') {
       let ts = await this.#tokens.get(key);
+      const held = !!ts;
       if (ts?.isExpired(this.#opts.refreshSkewSec)) {
         ts = ts.canRotate() ? await this.#tokens.rotate(key) : (ts.isExpired() ? undefined : ts);
       }
       if (!ts) {
-        await this.#tokens.delete(key).catch(() => {});
+        // Deleted only when it was there and has expired: an entry this page cannot read (a key id it
+        // does not know yet) is left for the pages that can.
+        if (held) await this.#tokens.delete(key).catch(() => {});
         await this.#mutate(() => this.#setStatus(key, 'tokens-missing'));
       } else if (this.#opts.onActivate) {
         this.#activating = key;

@@ -30,12 +30,20 @@ What is cached does not change: the grant, its tokens and the subject's claims s
 Every entry is an envelope:
 
 ```json
-{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": 1767052800000000 }
+{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": "Xb3…Q.4" }
 ```
 
-`ct` is the AES-256-GCM ciphertext and tag (WebCrypto `AES-GCM`) of the entry: the value, its `version`, `createdAt` and `lastUsedAt`. `nonce` is 12 random bytes, fresh for every write. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the UTF-8 bytes) concatenation of `iya-token-cache/v1`, the cache's namespace, the slot name and `kid`, so an envelope copied to another slot, another cache or another key id does not decrypt. `version` is repeated outside the ciphertext for compare-and-set and must match the sealed one.
+`ct` is the AES-256-GCM ciphertext and tag (WebCrypto `AES-GCM`) of the entry: the value, its `version`, `createdAt` and `lastUsedAt`. `nonce` is 12 random bytes, fresh for every write. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the UTF-8 bytes) concatenation of `iya-token-cache/v1`, the cache's namespace, the slot name and `kid`, so an envelope copied to another slot, another cache or another key id does not decrypt. `version` is repeated outside the ciphertext for compare-and-set and must match the sealed one. It is a random 96-bit generation and a counter: every new entry (a sign-in) starts a new generation, and each rewrite of it counts one on. So a rotation that read an entry before a sign-out and a new sign-in can never compare-and-set over the new entry.
 
-An entry that does not decrypt or authenticate (altered, written with a key that is gone, or written in clear before this version) is deleted and read as no entry: the person signs in again. The application never sees an error for it.
+What a read does with an entry it cannot use:
+
+| The entry | The read | The entry |
+|---|---|---|
+| fails authentication (altered, copied to another slot), or is malformed, or was written in clear before this version | no entry: the person signs in again | **deleted** |
+| is under a `kid` this page's provider does not know (yet) | no entry | **kept**: during a rolling rotation another page may know the key |
+| cannot be read because the provider failed (threw, rejected, an outage, something that is not an AES-GCM key) | throws `GNAPClientError` with `code: 'cache_key_unavailable'` | **kept**, and found again once the provider works |
+
+The application sees an error only in the last case.
 
 ### Keys
 
@@ -84,13 +92,17 @@ Each entry carries `createdAt` (the sign-in) and `lastUsedAt`. A read finds it e
 
 There are no timers for this. `lastUsedAt` is written back at most once a minute, by compare-and-set, so reads stay cheap. A dormant account (one no tab has active) is not read, so it reaches its idle timeout after a day unused.
 
+## The size bound
+
+`AccountManager`'s `maxAccounts` (default 10) is the cache's size bound. Making room reads only the account list, one entry holding no token, and forgets the account that left longest ago: no grant is decrypted to choose it.
+
 ## Rotation
 
 - **Single flight.** Concurrent rotations of one grant in a page share one request; across the origin's tabs a Web Lock makes the others wait and reuse the token the first obtained.
 - **Compare-and-set.** The new grant is written back only over the entry the rotation started from (`compareAndSet(slot, expectedVersion, value)`). A grant deleted meanwhile (signed out, or ended by a security event, in any tab) stays deleted, and the new token is revoked at the AS rather than left valid.
 - **Recovery.** When the AS refuses the management token just sent (`invalid_rotation`), the store is read once more: if another tab or process has already rotated the grant, its token is used; otherwise the grant is dropped.
 
-The library's stores implement `compareAndSet` (`MemoryTokenStore` and `WebStorageTokenStore` synchronously, `IndexedDBTokenStore` in one readwrite transaction). A store of the application's own may add it, `compareAndSet(key, expectedVersion, value) → boolean`, replacing the value only if the held value's `version` is `expectedVersion`. Without it the library reads, checks and writes, which is not atomic between processes that do not share the Web Lock.
+The library's stores implement `compareAndSet` (`MemoryTokenStore` and `WebStorageTokenStore` synchronously, `IndexedDBTokenStore` in one readwrite transaction). A store of the application's own may add it, `compareAndSet(key, expectedVersion, value) → boolean`, replacing the value only if the held value's `version` (a string) is `expectedVersion`. Without it the library reads, checks and writes, which is not atomic between processes that do not share the Web Lock.
 
 ## Revocation on Shared Signals
 
