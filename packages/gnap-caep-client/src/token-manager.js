@@ -121,10 +121,18 @@ export class TokenManager extends Emitter {
    * @returns {Promise<GrantSet>}
    */
   rotate(key) {
+    return this.#rotate(key);
+  }
+
+  /**
+   * `seen`: the grant the caller decided to rotate. When another rotation has replaced it by the time the
+   * lock is held, that one's token is used rather than rotating a second time.
+   */
+  #rotate(key, seen) {
     const existing = this.#inflight.get(key);
     if (existing) return existing;
     const p = (async () => {
-      const before = await this.get(key);
+      const before = seen ?? await this.get(key);
       if (!before) throw new GNAPClientError(`No tokens cached for ${key}`, { code: 'no_tokens' });
       try {
         return await withLock(rotationLock(key), async () => {
@@ -217,7 +225,7 @@ export class TokenManager extends Emitter {
     if (!ts) throw new GNAPClientError(`No tokens cached for ${key}`, { code: 'no_tokens' });
     if (forceRefresh || ts.isExpired(this.#opts.refreshSkewSec)) {
       if (ts.canRotate()) {
-        ts = await this.rotate(key);
+        ts = await this.#rotate(key, ts);
       } else if (ts.isExpired()) {
         await this.#drop(key, 'expired');
         throw new GNAPClientError('Access token expired and cannot be rotated', { code: 'token_expired' });
