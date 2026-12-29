@@ -1,0 +1,153 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { describe, it } from 'node:test';
+import { createLocalJWKSet } from 'jose';
+import { ASYMMETRIC_JWS_ALGS, CLIENT_KEY_ALGS, ClientKey } from '../src/index.js';
+import { JWS_ALGORITHMS, rowFor, signerFor, verifiedByStandard, verifierFor } from '../src/crypto/algorithms.js';
+import { PROVIDERS } from '../src/crypto/providers.js';
+import { verifyJwt, verifySignatureBytes } from '../src/jws.js';
+
+/**
+ * The provider table (src/crypto/algorithms.js): it covers exactly what the library verifies and signs,
+ * every `iya` row is on the migration checklist below, and verification and signing stay correct when
+ * `standard` and `iya` algorithms run at the same time.
+ */
+
+/**
+ * THE MIGRATION CHECKLIST: every row still on the library's own code, with the released library (or
+ * platform) support that lets it move to `standard`. Moving a row is: the release ships, this entry is
+ * deleted, the row's `verify`/`sign` becomes `standard`, and the interop vectors still pass. The test fails
+ * if this list and the table's `iya` rows differ, so neither can change without the other.
+ */
+const IYA_CHECKLIST = {
+  ES256K: 'a jose release after 6.3.1 with ES256K, on a WebCrypto with secp256k1 (no browser has one)',
+  'EdDSA/Ed448': 'a jose release after 6.3.1 with Ed448, and Ed448 in Chromium\'s WebCrypto',
+  'ML-DSA-44': 'jose 6.3.1 already has it; moves when Firefox and Safari ship ML-DSA in WebCrypto',
+  'ML-DSA-65': 'jose 6.3.1 already has it; moves when Firefox and Safari ship ML-DSA in WebCrypto',
+  'ML-DSA-87': 'jose 6.3.1 already has it; moves when Firefox and Safari ship ML-DSA in WebCrypto',
+  'SLH-DSA-SHA2-128s': 'a jose release after 6.3.1 with SLH-DSA, and SLH-DSA in browsers\' WebCrypto',
+  'SLH-DSA-SHAKE-128s': 'a jose release after 6.3.1 with SLH-DSA, and SLH-DSA in browsers\' WebCrypto',
+  'ML-DSA-44-ES256': 'draft-ietf-jose-pq-composite-sigs as an RFC, in a jose release after 6.3.1',
+  'ML-DSA-65-ES256': 'draft-ietf-jose-pq-composite-sigs as an RFC, in a jose release after 6.3.1',
+  'ML-DSA-65-ES384': 'draft-ietf-jose-pq-composite-sigs as an RFC, in a jose release after 6.3.1',
+  'ML-DSA-87-ES384': 'draft-ietf-jose-pq-composite-sigs as an RFC, in a jose release after 6.3.1',
+  'ML-DSA-44-Ed25519': 'draft-ietf-jose-pq-composite-sigs as an RFC, in a jose release after 6.3.1',
+  'ML-DSA-65-Ed25519': 'draft-ietf-jose-pq-composite-sigs as an RFC, in a jose release after 6.3.1',
+  'ML-DSA-87-Ed448': 'draft-ietf-jose-pq-composite-sigs as an RFC, in a jose release after 6.3.1',
+};
+
+const rowName = (r) => (r.crv ? `${r.alg}/${r.crv}` : r.alg);
+
+const FIXTURES = new URL('./fixtures/sig-interop/', import.meta.url);
+const index = JSON.parse(readFileSync(new URL('index.json', FIXTURES), 'utf8'));
+const vectors = index.vectors
+  .filter((v) => v.kind === 'jws' && !v.alg.startsWith('HS'))
+  .map((v) => ({ ...v, data: JSON.parse(readFileSync(new URL(v.file, FIXTURES), 'utf8')) }));
+
+describe('the provider table', () => {
+  it('has one row per algorithm (and per curve for EdDSA), frozen', () => {
+    const names = JWS_ALGORITHMS.map(rowName);
+    assert.equal(new Set(names).size, names.length);
+    assert.ok(Object.isFrozen(JWS_ALGORITHMS));
+    for (const r of JWS_ALGORITHMS) {
+      assert.ok(Object.isFrozen(r));
+      assert.ok(['standard', 'iya'].includes(r.verify), rowName(r));
+      assert.ok([null, 'standard', 'iya'].includes(r.sign), rowName(r));
+    }
+    assert.ok(Object.isFrozen(PROVIDERS) && Object.isFrozen(PROVIDERS.standard) && Object.isFrozen(PROVIDERS.iya));
+  });
+
+  it('verifies exactly ASYMMETRIC_JWS_ALGS and signs exactly CLIENT_KEY_ALGS', () => {
+    assert.deepEqual([...new Set(JWS_ALGORITHMS.map((r) => r.alg))].sort(), [...ASYMMETRIC_JWS_ALGS].sort());
+    assert.deepEqual(JWS_ALGORITHMS.filter((r) => r.sign).map((r) => r.alg).sort(), [...CLIENT_KEY_ALGS].sort());
+    for (const alg of CLIENT_KEY_ALGS) assert.ok(signerFor(alg), alg);
+    assert.equal(signerFor('Ed25519'), undefined);
+    assert.equal(rowFor('EdDSA', { crv: 'Ed448' }).sign, null);
+  });
+
+  it('the migration checklist is every iya row, with what it waits for; no standard row waits', () => {
+    const iyaRows = JWS_ALGORITHMS.filter((r) => r.verify === 'iya' || r.sign === 'iya');
+    assert.deepEqual(iyaRows.map(rowName).sort(), Object.keys(IYA_CHECKLIST).sort());
+    for (const r of iyaRows) assert.ok(typeof r.awaiting === 'string' && r.awaiting.length > 0, rowName(r));
+    for (const r of JWS_ALGORITHMS.filter((x) => !iyaRows.includes(x))) assert.equal(r.awaiting, undefined, rowName(r));
+  });
+
+  it('routes classic algorithms to jose and the rest to the library\'s own code', () => {
+    for (const alg of ['RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'ES256', 'ES384', 'ES512', 'Ed25519']) {
+      assert.equal(verifierFor(alg), 'standard', alg);
+      assert.ok(verifiedByStandard(alg), alg);
+    }
+    assert.equal(verifierFor('EdDSA', { crv: 'Ed25519' }), 'standard');
+    assert.equal(verifierFor('EdDSA', { crv: 'Ed448' }), 'iya');
+    assert.equal(verifierFor('EdDSA', { crv: 'X25519' }), undefined);
+    assert.equal(verifiedByStandard('EdDSA'), false);
+    for (const alg of ['ES256K', 'ML-DSA-44', 'SLH-DSA-SHAKE-128s', 'ML-DSA-87-Ed448']) assert.equal(verifierFor(alg), 'iya', alg);
+    for (const alg of ['none', 'HS256', 'RSA1_5', undefined]) assert.equal(verifierFor(alg), undefined, String(alg));
+    assert.equal(PROVIDERS.iya.verifyJwt, undefined, 'the iya provider never parses a JWT itself');
+  });
+});
+
+describe('standard and iya providers at the same time', () => {
+  it('verifies valid and refuses altered vectors of every algorithm concurrently, started together', async () => {
+    const chosen = vectors.filter((v) => v.expect === 'valid' || v.case === 'sig-flipped' || v.case === 'wrong-key');
+    const algs = new Set(chosen.map((v) => v.alg));
+    assert.ok(['RS256', 'ES256', 'ES256K', 'ML-DSA-44', 'SLH-DSA-SHA2-128s', 'ML-DSA-65-ES256'].every((a) => algs.has(a)));
+    const ROUNDS = 3;
+    /** @type {() => void} */
+    let release = () => {};
+    const barrier = new Promise((resolve) => { release = resolve; });
+    let ready = 0;
+    const runs = [];
+    for (let round = 0; round < ROUNDS; round++) {
+      for (const v of chosen) {
+        runs.push((async () => {
+          const jwks = createLocalJWKSet(v.data.jwks);
+          ready += 1;
+          await barrier;
+          try {
+            const { payload } = await verifyJwt(v.data.token, jwks, { algorithms: ASYMMETRIC_JWS_ALGS });
+            return { v, ok: true, jti: payload.jti };
+          } catch (err) {
+            return { v, ok: false, err };
+          }
+        })());
+      }
+    }
+    // Every task has reached the barrier before any verifies.
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(ready, runs.length);
+    release();
+    const results = await Promise.all(runs);
+    for (const r of results) {
+      if (r.v.expect === 'valid') {
+        assert.ok(r.ok, `${r.v.file}: ${r.err?.message}`);
+        assert.equal(r.jti, r.v.data.payload.jti);
+      } else {
+        assert.equal(r.ok, false, `${r.v.file} verified`);
+      }
+    }
+  });
+
+  it('signs and verifies request bytes with standard and iya keys concurrently, started together', async () => {
+    const algs = ['ES256', 'PS256', 'RS256', 'EdDSA', 'ES256K', 'ML-DSA-44', 'ML-DSA-65-ES256', 'ML-DSA-44-Ed25519'];
+    // Two keys per algorithm: a signature must verify under its own key and not under the other one.
+    const keys = await Promise.all(algs.flatMap((alg) => [ClientKey.create({ alg }), ClientKey.create({ alg })]));
+    /** @type {() => void} */
+    let release = () => {};
+    const barrier = new Promise((resolve) => { release = resolve; });
+    const runs = keys.flatMap((key) => [0, 1, 2].map(async (i) => {
+      const data = new TextEncoder().encode(`"@method": POST\n"@signature-params": ("@method");created=${i};keyid="${key.thumbprint}"`);
+      await barrier;
+      const sig = await key.sign(data);
+      const good = await verifySignatureBytes(key.alg, key.publicJwk, data, sig);
+      const other = /** @type {ClientKey} */ (keys.find((k) => k !== key && k.alg === key.alg));
+      const crossed = await verifySignatureBytes(key.alg, other.publicJwk, data, sig);
+      return { alg: key.alg, good, crossed };
+    }));
+    release();
+    for (const r of await Promise.all(runs)) {
+      assert.equal(r.good, true, r.alg);
+      assert.equal(r.crossed, false, r.alg);
+    }
+  });
+});

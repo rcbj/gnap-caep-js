@@ -12,7 +12,7 @@ import { describe, it } from 'node:test';
 import { CLIENT_KEY_ALGS, ClientKey, GNAP_PENDING_ALGS, GNAPClient, MemoryKeyStore, TransactionStore, WebStorageKeyStore } from '../src/index.js';
 import { signRequest } from '../src/httpsig.js';
 import { verifySignatureBytes } from '../src/jws.js';
-import { BYTE_KEY_ALGS } from '../src/signer.js';
+import { signerFor } from '../src/crypto/algorithms.js';
 import { createStubAS } from './stub-as.js';
 
 const IYA_STS_ASYMMETRIC = [
@@ -45,7 +45,7 @@ describe('GNAP httpsig key proofs in every algorithm', () => {
   for (const alg of CLIENT_KEY_ALGS) {
     it(`${alg}: signs a grant request the library's verifier accepts, with no alg parameter`, async () => {
       const key = await ClientKey.create({ alg });
-      assert.equal(key.extractable, BYTE_KEY_ALGS.includes(alg));
+      assert.equal(key.extractable, signerFor(alg) === 'iya');
       const clientKey = key.keyObject();
       assert.equal(clientKey.jwk.alg, alg);
       assert.equal(clientKey.jwk.kid, key.thumbprint);

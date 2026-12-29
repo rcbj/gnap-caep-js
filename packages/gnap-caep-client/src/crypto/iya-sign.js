@@ -1,22 +1,19 @@
-// Signing with every asymmetric JWS algorithm iya-sts accepts from a client
-// (sig-interop-vectors/OUTBOUND_SPEC.md), for GNAP's httpsig key proof (RFC 9421 section 3.3.7: the
-// JWS algorithm's signature encoding). Two kinds of key:
+// The `iya` signing provider's code (see src/crypto/algorithms.js): signing a GNAP httpsig key proof
+// (RFC 9421 section 3.3.7: the JWS algorithm's signature encoding) with the algorithms neither jose nor
+// browsers' WebCrypto offer, so the key is held as bytes in this page's memory: ES256K
+// (@noble/curves secp256k1), ML-DSA-44/65/87 and SLH-DSA-SHA2-128s / SLH-DSA-SHAKE-128s
+// (@noble/post-quantum; pure, empty context), and the composite ML-DSA algorithms of
+// draft-ietf-jose-pq-composite-sigs in their -07 encoding (DER ECDSA half, 0x04 point). These keys
+// are always EXTRACTABLE: script in the page can read them. A non-extractable key needs WebCrypto
+// (the `standard` provider, src/crypto/standard.js).
 //
-// - WebCrypto keys (a CryptoKeyPair; the private key can be non-extractable): ES256, ES384, ES512
-//   (raw r || s), PS256/384/512 (salt = hash length), RS256/384/512 and EdDSA with Ed25519.
-// - Keys held as bytes in this page's memory, because WebCrypto has no such algorithm: ES256K
-//   (@noble/curves secp256k1), ML-DSA-44/65/87 and SLH-DSA-SHA2-128s / SLH-DSA-SHAKE-128s
-//   (@noble/post-quantum; pure, empty context), and the composite ML-DSA algorithms of
-//   draft-ietf-jose-pq-composite-sigs in their -07 encoding (DER ECDSA half, 0x04 point). These keys
-//   are always EXTRACTABLE: script in the page can read them. A non-extractable key needs WebCrypto.
-//
-// EdDSA is Ed25519 (WebCrypto). iya-sts refuses the post-quantum ones in GNAP key proofs until
-// rcbj/iya-sts#2709 (GNAP_PENDING_ALGS in keys.js).
+// Moved unchanged from src/signer.js; the algorithm lists are now the rows of src/crypto/algorithms.js,
+// and the RFC 7638 thumbprint is jose's calculateJwkThumbprint (it has the RFC 9964 AKP members).
+// iya-sts refuses the post-quantum ones in GNAP key proofs until rcbj/iya-sts#2709 (GNAP_PENDING_ALGS
+// in keys.js).
 
-import { base64url } from './util.js';
+import { base64url } from '../util.js';
 
-/** Signed through WebCrypto (non-extractable keys possible). */
-export const WEBCRYPTO_ALGS = Object.freeze(['ES256', 'ES384', 'ES512', 'PS256', 'PS384', 'PS512', 'RS256', 'RS384', 'RS512', 'EdDSA']);
 const ML_DSA = {
   'ML-DSA-44': { name: 'ml_dsa44', pub: 1312 },
   'ML-DSA-65': { name: 'ml_dsa65', pub: 1952 },
@@ -37,12 +34,6 @@ const COMPOSITES = {
   'ML-DSA-87-Ed448': { ml: 'ML-DSA-87', trad: ED448, ph: 'SHAKE256', label: 'COMPSIG-MLDSA87-Ed448-SHAKE256' },
 };
 const COMPOSITE_PREFIX = 'CompositeAlgorithmSignatures2025';
-/** Held as bytes (always extractable). */
-export const BYTE_KEY_ALGS = Object.freeze(['ES256K', ...Object.keys(ML_DSA), ...Object.keys(SLH_DSA), ...Object.keys(COMPOSITES)]);
-/** The post-quantum ones among them. */
-export const PQ_SIGNING_ALGS = Object.freeze(BYTE_KEY_ALGS.filter((a) => a !== 'ES256K'));
-/** Every algorithm a client key can sign with. */
-export const SIGNING_ALGS = Object.freeze([...WEBCRYPTO_ALGS, ...BYTE_KEY_ALGS]);
 
 const utf8 = new TextEncoder();
 const concat = (...parts) => {
@@ -141,16 +132,4 @@ export async function signBytes(alg, secret, input) {
     ? curve.sign(m, secret.subarray(32), { prehash: true, format: 'der' })
     : curve.sign(m, secret.subarray(32));
   return concat(mlSig, tradSig);
-}
-
-/**
- * RFC 7638 SHA-256 thumbprint of a public JWK: EC `crv kty x y`, RSA `e kty n`, OKP `crv kty x`,
- * AKP (RFC 9964) `alg kty pub`.
- * @param {Record<string, string>} jwk
- */
-export async function jwkThumbprint(jwk) {
-  const members = { EC: ['crv', 'kty', 'x', 'y'], RSA: ['e', 'kty', 'n'], OKP: ['crv', 'kty', 'x'], AKP: ['alg', 'kty', 'pub'] }[jwk.kty];
-  if (!members) throw new TypeError(`no thumbprint for a ${jwk.kty} key`);
-  const json = `{${members.map((m) => `${JSON.stringify(m)}:${JSON.stringify(jwk[m])}`).join(',')}}`;
-  return base64url(new Uint8Array(await crypto.subtle.digest('SHA-256', utf8.encode(json))));
 }
