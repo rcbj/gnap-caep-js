@@ -6,7 +6,7 @@
 // application gives it a `cacheKeyProvider`. See docs/token-cache.md.
 
 import { GNAPClientError } from './errors.js';
-import { base64url, randomToken } from './util.js';
+import { base64url, randomToken, rotationLock, tryWithLock } from './util.js';
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -463,7 +463,10 @@ export class CacheStore {
     if (now - entry.lastUsedAt >= MINUTE) {
       const touched = { ...entry, lastUsedAt: now, version: nextVersion(entry.version) };
       try {
-        if (await this.#cas(slot, entry.version, await this.#seal(slot, touched))) return touched;
+        // Under the lock rotations and deletes hold (Web Storage's compare-and-set is atomic only within a
+        // tab), and skipped while somebody holds it: inside a rotation, or racing one.
+        const done = await tryWithLock(rotationLock(id), async () => this.#cas(slot, entry.version, await this.#seal(slot, touched)));
+        if (done) return touched;
       } catch {
         // The write-back is an optimisation: a failure to make it leaves the entry as it was read.
       }

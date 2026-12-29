@@ -2,7 +2,7 @@ import { CacheStore } from './cache.js';
 import { GNAPClientError, GNAPError } from './errors.js';
 import { GrantSet } from './grant-set.js';
 import { MemoryTokenStore } from './stores.js';
-import { Emitter, withLock } from './util.js';
+import { Emitter, rotationLock, withLock } from './util.js';
 
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
@@ -283,9 +283,4 @@ export class TokenManager extends Emitter {
     timer.unref?.();
     this.#timers.set(key, timer);
   }
-}
-
-/** The lock one key's rotations and deletes share, across this origin's tabs. */
-function rotationLock(key) {
-  return `gnap-caep-client:rotate:${key}`;
 }

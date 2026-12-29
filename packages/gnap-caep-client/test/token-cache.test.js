@@ -10,6 +10,7 @@ import {
   SSFReceiver, Subject, TokenManager, TransactionStore, WebStorageTokenStore,
 } from '../src/index.js';
 import { resetPlaintextWarning } from '../src/cache.js';
+import { withLock } from '../src/util.js';
 import { createStubAS } from './stub-as.js';
 
 const SECRET_AT = 'at-SECRET-access-token-value';
@@ -792,6 +793,25 @@ describe('review fixes', () => {
     } finally {
       w.close();
     }
+  });
+
+  it('writes lastUsedAt back only under the lock a rotation holds, and skips it while the lock is taken', async () => {
+    const c = { t: 1_000_000_000_000 };
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing, { now: () => c.t });
+    await cache.set('k', { a: 1 });
+    const slot = await cache.slot('k');
+    const v0 = backing.get(slot).version;
+    c.t += 2 * 60_000;
+    let release;
+    const held = withLock('gnap-caep-client:rotate:k', () => new Promise((r) => { release = r; }));
+    await new Promise((r) => setTimeout(r, 5));
+    assert.deepEqual(await cache.get('k'), { a: 1 }, 'the read is answered');
+    assert.equal(backing.get(slot).version, v0, 'no write-back while a rotation holds the lock');
+    release();
+    await held;
+    await cache.get('k');
+    assert.notEqual(backing.get(slot).version, v0, 'written back once the lock is free');
   });
 
   it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {
