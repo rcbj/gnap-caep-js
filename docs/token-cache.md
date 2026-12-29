@@ -19,7 +19,7 @@ title: The token cache
 | Idle timeout | **24 hours** | `idleTimeout` (milliseconds, `0` = off) |
 | Absolute lifetime | **30 days** after sign-in | `absoluteLifetime` (milliseconds, `0` = off) |
 | Single-flight rotation, compare-and-set write-back | **On** | — |
-| Revocation on Shared Signals | **Off** until the application calls `accounts.attachReceiver(receiver)` | `attachReceiver()` |
+| Revocation on Shared Signals | **Off** until the application calls `accounts.attachReceiver(receiver)`; then only the session-ending events (`DEFAULT_ENDING_EVENTS`) | `attachReceiver(receiver, { endOn })` |
 | Redaction of tokens and keys | **On** | — |
 | Key-bound tokens | **On**, as before: GNAP access tokens are bound to the client key, and `requireBoundTokens` (default `true`) refuses a bearer token | `requireBoundTokens` (unchanged) |
 
@@ -96,24 +96,23 @@ The library's stores implement `compareAndSet` (`MemoryTokenStore` and `WebStora
 
 ```js
 const receiver = new SSFReceiver({ /* … */ });
-const detach = accounts.attachReceiver(receiver);
+const detach = accounts.attachReceiver(receiver);                       // DEFAULT_ENDING_EVENTS
+// or: accounts.attachReceiver(receiver, { endOn: REVOKING_EVENTS });    // the opt-in events too
 ```
 
-`attachReceiver()` registers handlers that end, through the shared cache (so every tab sees it), the accounts these events name (`REVOKING_EVENTS`):
+`attachReceiver()` registers handlers that end, through the shared cache (so every tab sees it), the accounts the events in `endOn` name:
 
-| Event | Ends |
-|---|---|
-| CAEP `session-revoked` | the account holding the grant or token named (`gnap-grant:<id>`, `gnap-token:<jti>` in a complex subject's `session`); for a subject naming only the person, each of that person's accounts; for the AS's own sign-on session, the accounts of the `user` named |
-| CAEP `credential-change`, `token-claims-change` | the person's accounts (the next use signs in again) |
-| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | the person's accounts |
+| Event | In the default `endOn` | Ends |
+|---|---|---|
+| CAEP `session-revoked` | yes | the account holding the grant or token named (`gnap-grant:<id>`, `gnap-token:<jti>` in a complex subject's `session`); for a subject naming only the person, each of that person's accounts; for the AS's own sign-on session, the accounts of the `user` named |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | yes | the person's accounts |
+| CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | **no**: only when named in `endOn` | the person's accounts (the next use signs in again) |
 
-An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` does the same for a SET received another way. Nothing is attached unless the application calls it.
+`DEFAULT_ENDING_EVENTS` is the default list and `REVOKING_EVENTS` every event it can act on. An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` ends the accounts any event names, for a SET received another way. Nothing is attached unless the application calls `attachReceiver()`.
 
 ## Redaction
 
-`GrantSet#toJSON()`, `toString()` and `util.inspect` leave out the access token, the management and continuation tokens and the subject's assertions, so logging a grant leaks none. `GrantSet#serialize()` is the full form a store keeps, and `GrantSet.from()` reads it back. The key providers, the stores and `CacheStore` print only their class name. An error's `response` (the AS's response body) is still readable as `err.response` but left out of `JSON.stringify(err)` and `util.inspect(err)`. The library's own console lines name no token.
-
-**Changed:** `JSON.stringify(grantSet)` no longer carries the tokens. Code that kept a grant that way should use `grantSet.serialize()`.
+`GrantSet#toString()` and `util.inspect` leave out the access token, the management and continuation tokens and the subject's assertions, so printing a grant leaks none; `GrantSet#redacted()` is the same view as an object, for a log line. `GrantSet#toJSON()` is unchanged and keeps every field, because applications persist grants with `JSON.stringify`: never log its output. `serialize()` is the same full form, and `GrantSet.from()` reads either back. The key providers, the stores and `CacheStore` print only their class name. An error's `response` (the AS's response body) is still readable as `err.response` but left out of `JSON.stringify(err)` and `util.inspect(err)`. The library's own console lines name no token.
 
 ## What JavaScript cannot do
 

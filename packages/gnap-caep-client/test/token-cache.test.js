@@ -6,7 +6,7 @@ import { inspect } from 'node:util';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   AccountManager, CacheStore, CAEP, clearDiscoveryCache, GNAPClient, GNAPClientError, GNAPError, GrantSet,
-  IndexedDBCacheKeyProvider, MemoryTokenStore, RandomCacheKeyProvider, REVOKING_EVENTS, RISC, StaticCacheKeyProvider,
+  DEFAULT_ENDING_EVENTS, IndexedDBCacheKeyProvider, MemoryTokenStore, RandomCacheKeyProvider, REVOKING_EVENTS, RISC, StaticCacheKeyProvider,
   Subject, TokenManager, TransactionStore, WebStorageTokenStore,
 } from '../src/index.js';
 import { resetPlaintextWarning } from '../src/cache.js';
@@ -477,12 +477,16 @@ describe('rotation written back safely', () => {
 });
 
 describe('redaction', () => {
-  it('leaves every token out of a GrantSet\'s toString, toJSON and util.inspect, and keeps them in serialize()', () => {
+  it('leaves every token out of a GrantSet\'s toString and util.inspect, and keeps toJSON as it was', () => {
     const ts = grant();
-    for (const shown of [String(ts), `${ts}`, JSON.stringify(ts), inspect(ts, { depth: 10 }), inspect({ nested: ts }, { depth: 10 })]) {
+    for (const shown of [String(ts), `${ts}`, inspect(ts, { depth: 10 }), inspect({ nested: ts }, { depth: 10 }), JSON.stringify(ts.redacted())]) {
       assert.doesNotMatch(shown, SECRETS, shown);
     }
-    assert.equal(JSON.parse(JSON.stringify(ts)).manage.uri, ts.manage.uri, 'the URIs stay');
+    assert.equal(ts.redacted().manage.uri, ts.manage.uri, 'the URIs stay');
+    const persisted = GrantSet.from(JSON.parse(JSON.stringify(ts)));
+    assert.equal(persisted.access_token, ts.access_token, 'JSON.stringify still persists a grant');
+    assert.equal(persisted.manage.access_token.value, ts.manage.access_token.value);
+    assert.deepEqual(ts.toJSON(), ts.serialize());
     const full = ts.serialize();
     assert.equal(full.access_token, ts.access_token);
     assert.equal(GrantSet.from(full).manage.access_token.value, ts.manage.access_token.value);
@@ -559,6 +563,27 @@ describe('revocation on Shared Signals', () => {
     assert.equal(r.handlers.size, 0);
   });
 
+  it('by default ends accounts only on the session-ending events, and on the others only when asked', async () => {
+    assert.deepEqual(new Set(DEFAULT_ENDING_EVENTS), new Set([CAEP.SESSION_REVOKED, RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED,
+      RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE]));
+    const optIn = REVOKING_EVENTS.filter((t) => !DEFAULT_ENDING_EVENTS.includes(t));
+    assert.deepEqual(new Set(optIn), new Set([CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE, RISC.IDENTIFIER_CHANGED]));
+    const shared = new MemoryTokenStore();
+    const tab1 = await tab(shared);
+    const alice = await add(tab1, 'alice');
+    const r = fakeReceiver();
+    tab1.attachReceiver(r);
+    for (const type of optIn) await r.deliver(type, Subject.issSub(alice.iss, 'alice'));
+    assert.deepEqual(await statuses(tab1), { alice: 'signed-in' }, 'not ended by default');
+    assert.equal((await tab1.getTokenSet()).claims.sub, 'alice');
+    const r2 = fakeReceiver();
+    tab1.attachReceiver(r2, { endOn: [CAEP.CREDENTIAL_CHANGE] });
+    await r2.deliver(CAEP.TOKEN_CLAIMS_CHANGE, Subject.issSub(alice.iss, 'alice'));
+    assert.deepEqual(await statuses(tab1), { alice: 'signed-in' });
+    await r2.deliver(CAEP.CREDENTIAL_CHANGE, Subject.issSub(alice.iss, 'alice'));
+    assert.deepEqual(await statuses(tab1), { alice: 'ended' }, 'ended when opted in');
+  });
+
   for (const type of REVOKING_EVENTS) {
     it(`${type.slice(type.lastIndexOf('/') + 1)} about a person removes exactly that person's grant, seen from another tab`, async () => {
       const shared = new MemoryTokenStore();
@@ -567,7 +592,7 @@ describe('revocation on Shared Signals', () => {
       const alice = await add(tab1, 'alice');
       const bob = await add(tab1, 'bob');
       const r = fakeReceiver();
-      tab2.attachReceiver(r);
+      tab2.attachReceiver(r, { endOn: [type] });
       const before = shared.keys().length;
       await r.deliver(type, Subject.issSub(alice.iss, 'alice'));
       assert.deepEqual(await statuses(tab1), { alice: 'ended', bob: 'signed-in' });
@@ -613,7 +638,7 @@ describe('revocation on Shared Signals', () => {
       const alice = await add(tab1, 'alice');
       const r = fakeReceiver();
       tab2.attachReceiver(r);
-      await barrier(4, (i) => (i === 2 ? r.deliver(CAEP.CREDENTIAL_CHANGE, Subject.issSub(alice.iss, 'alice')) : tab1.rotate()));
+      await barrier(4, (i) => (i === 2 ? r.deliver(RISC.CREDENTIAL_COMPROMISE, Subject.issSub(alice.iss, 'alice')) : tab1.rotate()));
       assert.deepEqual(await statuses(tab1), { alice: 'ended' }, `round ${round}`);
       await assert.rejects(tab1.getTokenSet(), (e) => e.code === 'no_tokens');
       const live = await new TokenManager(await newClient(), { store: tab1Cache(shared), autoRefresh: false }).get(alice.key);

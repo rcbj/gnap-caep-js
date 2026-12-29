@@ -2,7 +2,7 @@ export { GNAPClient, interactionHash } from './gnap-client.js';
 export { ASYMMETRIC_JWS_ALGS } from './algs.js';
 export { GrantSet } from './grant-set.js';
 export { TokenManager } from './token-manager.js';
-export { AccountManager, accountKey, REVOKING_EVENTS } from './accounts.js';
+export { AccountManager, accountKey, DEFAULT_ENDING_EVENTS, REVOKING_EVENTS } from './accounts.js';
 export { CacheStore, RandomCacheKeyProvider, IndexedDBCacheKeyProvider, StaticCacheKeyProvider, DEFAULT_IDLE_TIMEOUT, DEFAULT_ABSOLUTE_LIFETIME } from './cache.js';
 export { IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore, TransactionStore } from './stores.js';
 export { ClientKey, CLIENT_KEY_ALGS, GNAP_PENDING_ALGS, IndexedDBKeyStore, MemoryKeyStore, WebStorageKeyStore } from './keys.js';

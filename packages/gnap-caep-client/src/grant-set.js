@@ -3,8 +3,9 @@ const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 
 /**
  * What a GNAP grant gave this client: one access token, how to manage it, how to continue the grant, and
- * who the resource owner is. Stored with `serialize()` / `GrantSet.from()`. `toJSON()`, `toString()` and
- * `util.inspect` leave out every token (and the subject's assertions), so logging a GrantSet leaks none.
+ * who the resource owner is. Serializable with `toJSON()` (or `serialize()`, the same) / `GrantSet.from()`.
+ * `toString()` and `util.inspect` leave out every token (and the subject's assertions), so printing a
+ * GrantSet leaks none; `toJSON()` keeps them, because applications persist grants with JSON.stringify.
  *
  * The access token is bound to the client key (it is presented as `Authorization: GNAP <value>` with an
  * HTTP message signature) unless `bearer` is true.
@@ -111,20 +112,24 @@ export class GrantSet {
   }
 
   /**
-   * Every field, tokens included: what a token store keeps. Never log it.
+   * Every field, tokens included: what a token store keeps. Never log it. The same as `toJSON()`.
    * @returns {Record<string, any>}
    */
   serialize() {
     return { ...this };
   }
 
+  /** @returns {Record<string, any>} */
+  toJSON() {
+    return { ...this };
+  }
+
   /**
-   * The grant without its secrets: no access token, no management or continuation token, and no
-   * subject assertions (an ID Token is a bearer credential at some relying parties). For logs and
-   * debugging; use `serialize()` to keep a grant.
+   * The grant without its secrets: no access token, no management or continuation token, and no subject
+   * assertions (an ID Token is a bearer credential at some relying parties). What `util.inspect` shows.
    * @returns {Record<string, any>}
    */
-  toJSON() {
+  redacted() {
     const { access_token: _a, manage, continue: cont, subject, ...rest } = this;
     const out = /** @type {Record<string, any>} */ ({ ...rest });
     if (manage) out.manage = { uri: manage.uri };
@@ -141,11 +146,11 @@ export class GrantSet {
   }
 
   [INSPECT]() {
-    return { GrantSet: this.toJSON() };
+    return { GrantSet: this.redacted() };
   }
 
   /**
-   * @param {GrantSet|Record<string, any>} value  A GrantSet, or one as stored (`serialize()`).
+   * @param {GrantSet|Record<string, any>} value  A GrantSet, or one as stored (`toJSON()` / `serialize()`).
    * @returns {GrantSet}
    */
   static from(value) {

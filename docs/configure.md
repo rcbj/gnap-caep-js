@@ -179,7 +179,7 @@ const accounts = await new AccountManager(client, {
 | `broadcast` | `true` | Tell this origin's other tabs about changes. |
 | `cacheKeyProvider`, `idleTimeout`, `absoluteLifetime` | as for `TokenManager` | See [the token cache](token-cache.md). |
 
-`accounts.attachReceiver(receiver)` ends the accounts a CAEP or RISC revocation event names; nothing is attached unless you call it ([the token cache](token-cache.md#revocation-on-shared-signals)).
+`accounts.attachReceiver(receiver)` ends the accounts a CAEP `session-revoked` or RISC session-ending event names (`endOn` adds `credential-change`, `token-claims-change`, `identifier-changed`); nothing is attached unless you call it ([the token cache](token-cache.md#revocation-on-shared-signals)).
 
 Which store to choose:
 

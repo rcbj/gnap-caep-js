@@ -69,12 +69,22 @@ const PROFILE_CLAIMS = ['iss', 'sub', 'uid', 'account', 'name', 'given_name', 'f
  */
 
 /**
- * The Shared Signals events `attachReceiver()` acts on by ending the accounts they name: each says the
- * grant, the credential it was approved with, or the account itself can no longer be relied on.
+ * The Shared Signals events `attachReceiver()` ends the accounts of BY DEFAULT: each says the grant, or the
+ * account itself, has ended. CAEP `session-revoked`; RISC `sessions-revoked`, `account-disabled`,
+ * `account-purged`, `credential-compromise`.
+ */
+export const DEFAULT_ENDING_EVENTS = Object.freeze([
+  CAEP.SESSION_REVOKED,
+  RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE,
+]);
+
+/**
+ * Every event `attachReceiver()` can end accounts on: the defaults, and CAEP `credential-change` and
+ * `token-claims-change` and RISC `identifier-changed`, which end accounts only when named in `endOn`
+ * (they do not always mean the grant is gone, and an application may rotate or ask again instead).
  */
 export const REVOKING_EVENTS = Object.freeze([
-  CAEP.SESSION_REVOKED, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE,
-  RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED,
+  ...DEFAULT_ENDING_EVENTS, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE, RISC.IDENTIFIER_CHANGED,
 ]);
 
 /**
@@ -479,9 +489,10 @@ export class AccountManager extends Emitter {
 
   /**
    * Ends, through the shared cache (so every tab sees it), the accounts a Shared Signals event on
-   * `receiver` names, for each event in `REVOKING_EVENTS`: CAEP `session-revoked`, `credential-change` and
-   * `token-claims-change`; RISC `sessions-revoked`, `account-disabled`, `account-purged`,
-   * `credential-compromise` and `identifier-changed`. An event naming a grant or token
+   * `receiver` names, for each event in `endOn`. By default (`DEFAULT_ENDING_EVENTS`) that is CAEP
+   * `session-revoked` and RISC `sessions-revoked`, `account-disabled`, `account-purged` and
+   * `credential-compromise`; add CAEP `credential-change`, `token-claims-change` or RISC
+   * `identifier-changed` (or all of `REVOKING_EVENTS`) to end accounts on those too. An event naming a grant or token
    * (`gnap-grant:` / `gnap-token:` in a complex subject's `session`) ends only the account holding it; one
    * naming only the person ends each of that person's accounts; a `session-revoked` about the authorization
    * server's own sign-on session (a session this page never learns) ends the accounts of the `user` it
@@ -490,10 +501,11 @@ export class AccountManager extends Emitter {
    * Nothing is attached unless this is called. The receiver's other handlers still run. Returns a function
    * that detaches the handlers again.
    * @param {import('./caep/ssf-receiver.js').SSFReceiver} receiver
-   * @param {{ events?: string[] }} [opts]  Default `REVOKING_EVENTS`.
+   * @param {{ endOn?: string[] }} [opts]  Default `DEFAULT_ENDING_EVENTS`.
    * @returns {() => void}
    */
-  attachReceiver(receiver, { events = REVOKING_EVENTS } = {}) {
+  attachReceiver(receiver, { endOn = DEFAULT_ENDING_EVENTS } = {}) {
+    const events = [...new Set(endOn)];
     const handler = (evt) => this.revokeForEvent(evt);
     for (const type of events) receiver.onEvent(type, handler);
     return () => {
