@@ -38,6 +38,9 @@ const NAMED_HANDLERS = {
  * @property {string} iss
  * @property {string|string[]} aud
  * @property {number} iat
+ * @property {boolean} [reapplied]  True when a handler is run again from the retry list (see `retryWindowMs`),
+ *           later than the SET was issued: a handler that ends sessions ends only those created at or
+ *           before `iat`, so a sign-in made since is not ended by an old event.
  * @property {string|undefined} txn
  * @property {Record<string, any>} set  All validated SET claims.
  * @property {string} raw               The SET as received (compact JWS).
@@ -200,7 +203,7 @@ export class SSFReceiver {
   #pendingErrs = {};
   /** jti -> when its handlers first failed (`now()`); bounded like the jti cache. */
   #firstFailure = new Map();
-  /** SETs past their window whose failed handlers are re-run: `{ evt, handlers }`, oldest first. */
+  /** SETs past their window whose failed handlers are re-run: `{ evt, iat, handlers }`, oldest first. */
   #retryList = [];
   /** The re-application of the retry list in progress, so a poll and receiveSet() do not run it twice. */
   #retrying;
@@ -838,7 +841,8 @@ export class SSFReceiver {
         this.#emitError(new SSFError('The retry list of security events is full; the oldest was dropped', { code: 'retry_list_full' }),
           { phase: 'handler' });
       }
-      this.#retryList.push(item);
+      // The SET's iat goes with it: a re-application ends only what existed when the event was issued.
+      this.#retryList.push({ evt: { ...item.evt, reapplied: true }, iat: item.evt.iat, handlers: item.handlers });
     }
     this.#emitError(new SSFError('A security event could not be applied within the retry window; it is kept and retried',
       { code: 'handler_deferred' }), { phase: 'handler' });

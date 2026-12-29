@@ -96,6 +96,16 @@ export class WebStorageTokenStore {
   /** @param {string} key */
   delete(key) { this.#storage.removeItem(this.#prefix + key); }
 
+  /** The keys held under this store's prefix. @returns {string[]} */
+  keys() {
+    const out = [];
+    for (let i = 0; i < this.#storage.length; i++) {
+      const k = this.#storage.key(i);
+      if (k?.startsWith(this.#prefix)) out.push(k.slice(this.#prefix.length));
+    }
+    return out;
+  }
+
   /**
    * Replaces the value at key only if the one held is at `expectedVersion`. Web Storage is synchronous
    * within a page, and the library's writers hold a Web Lock across tabs.
@@ -170,6 +180,8 @@ export class IndexedDBTokenStore {
   async set(key, value) { await this.#tx('readwrite', (s) => s.put(value, key)); }
   /** @param {string} key */
   async delete(key) { await this.#tx('readwrite', (s) => s.delete(key)); }
+  /** @returns {Promise<string[]>} */
+  async keys() { return (await this.#tx('readonly', (s) => s.getAllKeys())).map(String); }
 
   /**
    * Replaces the value at key only if the one held is at `expectedVersion`, in one readwrite

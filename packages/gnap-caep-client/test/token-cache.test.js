@@ -665,7 +665,7 @@ describe('review fixes', () => {
   };
 
   /** A real receiver on the stub's stream, polled by hand: the SETs left in the queue are the unacknowledged ones. */
-  const streamFor = async (w) => {
+  const streamFor = async (w, opts = {}) => {
     const client = await GNAPClient.discover({
       grantEndpoint: w.as.grantEndpoint, finishUri: 'https://app.test/callback', access: ['ssf.read'], fetch: w.as.fetch,
       transactionStore: new TransactionStore({ storage: null }),
@@ -674,7 +674,7 @@ describe('review fixes', () => {
     const grant = await client.callback(w.as.approve(url, 'receiver-owner'));
     const r = new SSFReceiver({
       transmitterIssuer: w.as.issuer, authorizationHeaders: (req) => client.resourceHeaders(grant, req), fetch: w.as.fetch,
-      pollIntervalMs: 60_000, onEventReceived: null,
+      pollIntervalMs: 60_000, onEventReceived: null, ...opts,
     });
     r.onError(() => {});
     await r.start();
@@ -874,6 +874,32 @@ describe('review fixes', () => {
     }
   });
 
+  it('deletes clear grants an earlier version left that its list no longer names, or with no list at all', async () => {
+    const w = await stubWorld();
+    try {
+      for (const withList of [true, false]) {
+        const backing = new MemoryTokenStore();
+        if (withList) backing.set('accounts', { accounts: [{ key: 'acct-named', iss: 'https://as.test', sub: 'n', status: 'signed-in', addedAt: 1, lastUsedAt: 1 }] });
+        backing.set('acct-named', grant().serialize());
+        backing.set('acct-evicted', grant().serialize());
+        backing.set('unrelated', { kept: true });
+        await (await w.manager(backing)).init();
+        assert.doesNotMatch(JSON.stringify(backing.keys().map((k) => backing.get(k))), SECRETS, `no token left in clear (list: ${withList})`);
+        assert.deepEqual(backing.get('unrelated'), { kept: true });
+      }
+      const storage = fakeStorage();
+      const web = new WebStorageTokenStore({ storage });
+      web.set('acct-stray', grant().serialize());
+      web.set('other', { kept: true });
+      assert.deepEqual(web.keys().sort(), ['acct-stray', 'other']);
+      await (await w.manager(web)).init();
+      assert.equal(web.get('acct-stray'), undefined, 'and from Web Storage');
+      assert.deepEqual(web.get('other'), { kept: true });
+    } finally {
+      w.close();
+    }
+  });
+
   it('a sign-in again whose account-list write fails keeps the grant the account had', async () => {
     const w = await stubWorld();
     try {
@@ -928,6 +954,50 @@ describe('review fixes', () => {
       failDeletes = false;
       await m.signOut(alice.key, { revoke: false });
       assert.equal(m.get(alice.key).status, 'signed-out');
+    } finally {
+      w.close();
+    }
+  });
+
+  it('an event re-applied from the retry list ends only sign-ins made at or before its iat', async () => {
+    const w = await stubWorld();
+    try {
+      const backing = new MemoryTokenStore();
+      let failDeletes = false;
+      const store = {
+        get: (k) => backing.get(k), set: (k, v) => backing.set(k, v),
+        compareAndSet: (k, e, v) => backing.compareAndSet(k, e, v),
+        delete: (k) => {
+          if (failDeletes) throw new Error('store unavailable');
+          backing.delete(k);
+        },
+        defaultCacheKeyProvider: backing.defaultCacheKeyProvider,
+      };
+      const later = await (await w.manager(store, { storeKey: 'page-later' })).init();
+      const old = await (await w.manager(store, { storeKey: 'page-old' })).init();
+      const alice = await w.add(later, 'alice');
+      await w.add(old, 'alice');
+      await new Promise((res) => setTimeout(res, 1100)); // the SET's iat is in whole seconds
+      const c = { t: 1_000_000_000_000 };
+      const { r, stream, queue } = await streamFor(w, { now: () => c.t, retryWindowMs: 60_000 });
+      later.attachReceiver(r);
+      old.attachReceiver(r);
+      await queue(CAEP.SESSION_REVOKED, Subject.issSub(alice.iss, 'alice'));
+      failDeletes = true;
+      await r.poll();
+      c.t += 120_000;
+      await r.poll(); // past the window: refused, and on the retry list
+      await r.poll(); // sends the refusal; the re-application still fails
+      assert.equal(stream.queue.size, 0);
+      failDeletes = false;
+      await new Promise((res) => setTimeout(res, 5));
+      await w.add(later, 'alice'); // a sign-in after the event was issued
+      await r.poll(); // re-applied
+      await later.init();
+      await old.init();
+      assert.equal(later.get(alice.key).status, 'signed-in', 'the sign-in made after the event survives');
+      assert.equal(old.get(alice.key).status, 'ended', 'the one made before it is ended');
+      await r.stop();
     } finally {
       w.close();
     }

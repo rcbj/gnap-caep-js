@@ -29,6 +29,7 @@ const PROFILE_CLAIMS = ['iss', 'sub', 'uid', 'account', 'name', 'given_name', 'f
  *           the AS, a security event or a refused rotation; see `endedReason`.
  * @property {string} [endedReason]
  * @property {number} addedAt
+ * @property {number} [signedInAt]  When the grant held now was written (milliseconds).
  * @property {number} lastUsedAt
  * @property {number} [changedAt]  When the status last left `signed-in`.
  */
@@ -335,7 +336,7 @@ export class AccountManager extends Emitter {
         }
         for (const c of PROFILE_CLAIMS) delete account[c];
         Object.assign(account, pick(claims, PROFILE_CLAIMS), {
-          status: 'signed-in', lastUsedAt: Date.now(), sessions: grantSet.sessionIds(), grantId: grantSet.grant_id,
+          status: 'signed-in', lastUsedAt: Date.now(), signedInAt: Date.now(), sessions: grantSet.sessionIds(), grantId: grantSet.grant_id,
         });
         delete account.endedReason;
         delete account.changedAt;
@@ -542,7 +543,9 @@ export class AccountManager extends Emitter {
    *
    * Rejects when the removal cannot be made — the account list or a grant cannot be read with this page's
    * keys, or the store fails — so a receiver does not acknowledge the SET and the transmitter sends it
-   * again. Applying an event twice is harmless: an account already ended is left alone.
+   * again. Applying an event twice is harmless: an account already ended is left alone. An event the
+   * receiver re-applies from its retry list (`evt.reapplied`) ends only accounts signed in at or before
+   * the SET's `iat`: a sign-in made after the event was issued is not ended by it.
    * @param {import('./caep/ssf-receiver.js').SecurityEvent} evt
    * @returns {Promise<Account[]>} The accounts ended.
    */
@@ -557,6 +560,10 @@ export class AccountManager extends Emitter {
     if (!targets.length && evt?.type === CAEP.SESSION_REVOKED && subject?.format === 'complex' && subject.user
       && subject.session?.format === 'opaque' && !/^gnap-(grant|token):/.test(String(subject.session.id ?? ''))) {
       targets = this.accountsForSubject(subject.user).filter(live);
+    }
+    if (evt?.reapplied && Number.isFinite(evt.iat)) {
+      const issued = evt.iat * 1000;
+      targets = targets.filter((a) => (a.signedInAt ?? a.addedAt ?? 0) <= issued);
     }
     const ended = [];
     for (const a of targets) {
@@ -581,20 +588,31 @@ export class AccountManager extends Emitter {
 
   /**
    * An earlier version kept the account list in clear at the raw `storeKey`, and each grant in clear at
-   * the raw account key. Those entries are never read again (the slots are HMAC-named now), so they are
-   * deleted, under the list's lock, the first time a page loads: the people they name sign in again.
+   * the raw account key (`acct-…`). Those entries are never read again (the slots are HMAC-named now), so
+   * they are deleted, under the list's lock, the first time a page loads: the people they name sign in
+   * again. Every such grant goes, not only those the old list names: one whose account was dropped from
+   * the list (or whose list is gone) could be left behind by that version. A store that can list its keys
+   * (`keys()`, as the built-in stores can) is searched for them; one that cannot loses those it names.
    */
   async #dropLegacy() {
     const backing = this.#store.backing;
-    const isLegacy = (v) => !!v && typeof v === 'object' && !('v' in v) && Array.isArray(v.accounts);
-    if (!isLegacy(await backing.get(this.#storeKey))) return;
+    const isLegacyList = (v) => !!v && typeof v === 'object' && !('v' in v) && Array.isArray(v.accounts);
+    const isLegacyGrant = (v) => !!v && typeof v === 'object' && !('v' in v);
+    const accountKey = (k) => typeof k === 'string' && /^acct-[A-Za-z0-9_-]+$/.test(k);
+    const candidates = async () => {
+      const list = await backing.get(this.#storeKey);
+      const named = isLegacyList(list) ? list.accounts.map((a) => a?.key) : [];
+      const listed = typeof backing.keys === 'function' ? await backing.keys() : [];
+      return { list: isLegacyList(list), keys: [...new Set([...named, ...listed])].filter(accountKey) };
+    };
+    const first = await candidates();
+    if (!first.list && !first.keys.length) return;
     await withLock(`gnap-caep-client:${this.#storeKey}`, async () => {
-      const legacy = await backing.get(this.#storeKey);
-      if (!isLegacy(legacy)) return;
-      for (const a of legacy.accounts) {
-        if (typeof a?.key === 'string' && /^acct-[A-Za-z0-9_-]+$/.test(a.key)) await backing.delete(a.key);
+      const now = await candidates();
+      for (const k of now.keys) {
+        if (isLegacyGrant(await backing.get(k))) await backing.delete(k);
       }
-      await backing.delete(this.#storeKey);
+      if (now.list) await backing.delete(this.#storeKey);
     });
   }
 

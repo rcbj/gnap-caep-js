@@ -638,7 +638,10 @@ function newVersion() {
 /** The next version in the same generation. */
 function nextVersion(version) {
   const at = version.lastIndexOf('.');
-  return `${version.slice(0, at)}.${Number(version.slice(at + 1)) + 1}`;
+  const n = Number(version.slice(at + 1));
+  // Past 2^53 a number no longer counts by one: start a new generation rather than repeat a version.
+  if (!Number.isSafeInteger(n + 1)) return newVersion();
+  return `${version.slice(0, at)}.${n + 1}`;
 }
 
 function isVersion(v) {
