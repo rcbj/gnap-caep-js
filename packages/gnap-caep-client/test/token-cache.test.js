@@ -766,6 +766,34 @@ describe('review fixes', () => {
     }
   });
 
+  it('a sign-in whose account-list write fails leaves no grant behind', async () => {
+    const w = await stubWorld();
+    try {
+      const backing = new MemoryTokenStore();
+      const listSlot = await new CacheStore(backing, { namespace: 'gnap-caep-client:accounts' }).slot('accounts');
+      let failList = false;
+      const store = {
+        get: (k) => backing.get(k), delete: (k) => backing.delete(k),
+        compareAndSet: (k, e, v) => backing.compareAndSet(k, e, v),
+        set: (k, v) => {
+          if (failList && k === listSlot) throw new Error('quota exceeded');
+          backing.set(k, v);
+        },
+        defaultCacheKeyProvider: backing.defaultCacheKeyProvider,
+      };
+      const m = await (await w.manager(store)).init();
+      assert.deepEqual(backing.keys(), [listSlot]);
+      failList = true;
+      await assert.rejects(w.add(m, 'alice'), /quota exceeded/);
+      assert.deepEqual(backing.keys(), [listSlot], 'no grant without its account');
+      failList = false;
+      await m.init();
+      assert.deepEqual(m.list(), []);
+    } finally {
+      w.close();
+    }
+  });
+
   it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {
     const w = await stubWorld();
     try {

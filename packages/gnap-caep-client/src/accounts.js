@@ -321,22 +321,34 @@ export class AccountManager extends Emitter {
     }
     const key = await accountKey(claims.iss, claims.sub);
     let added = false;
-    await this.#mutate(async () => {
-      let account = this.#accounts.get(key);
-      added = !account;
-      if (added) {
-        this.#makeRoom(grantSet);
-        account = /** @type {Account} */ ({ key, addedAt: Date.now() });
-        this.#accounts.set(key, account);
-      }
-      for (const c of PROFILE_CLAIMS) delete account[c];
-      Object.assign(account, pick(claims, PROFILE_CLAIMS), {
-        status: 'signed-in', lastUsedAt: Date.now(), sessions: grantSet.sessionIds(), grantId: grantSet.grant_id,
+    let grantWritten = false;
+    try {
+      await this.#mutate(async () => {
+        let account = this.#accounts.get(key);
+        added = !account;
+        if (added) {
+          this.#makeRoom(grantSet);
+          account = /** @type {Account} */ ({ key, addedAt: Date.now() });
+          this.#accounts.set(key, account);
+        }
+        for (const c of PROFILE_CLAIMS) delete account[c];
+        Object.assign(account, pick(claims, PROFILE_CLAIMS), {
+          status: 'signed-in', lastUsedAt: Date.now(), sessions: grantSet.sessionIds(), grantId: grantSet.grant_id,
+        });
+        delete account.endedReason;
+        delete account.changedAt;
+        await this.#tokens.set(key, grantSet, { schedule: false });
+        grantWritten = true;
       });
-      delete account.endedReason;
-      delete account.changedAt;
-      await this.#tokens.set(key, grantSet, { schedule: false });
-    });
+    } catch (err) {
+      // The grant was cached but the account list naming it could not be written: no grant may stay
+      // behind without its account, so it is removed and revoked.
+      if (grantWritten) {
+        await this.#tokens.delete(key).catch(() => {});
+        await this.#client.revokeGrant(grantSet).catch(() => {});
+      }
+      throw err;
+    }
     this.emit(added ? 'added' : 'updated', this.get(key));
     await this.#activate(key);
     return { account: /** @type {Account} */ (this.get(key)), grantSet, intent: context?.intent ?? 'sign-in', added };
