@@ -833,7 +833,6 @@ describe('review fixes', () => {
               return tx;
             },
           };
-          req.onupgradeneeded?.();
           req.onsuccess?.();
         });
         return req;
