@@ -1,34 +1,28 @@
-import { calculateJwkThumbprint, exportJWK, generateKeyPair, importJWK } from 'jose';
-import { BYTE_KEY_ALGS, PQ_SIGNING_ALGS, SIGNING_ALGS, byteKey, jwkThumbprint, signBytes } from './signer.js';
+import { calculateJwkThumbprint, exportJWK, importJWK } from 'jose';
+import { signerFor } from './crypto/algorithms.js';
+import { PROVIDERS } from './crypto/providers.js';
 import { base64url } from './util.js';
 
 /**
  * Client key algorithms this library can sign HTTP messages with: every asymmetric JWS algorithm
- * iya-sts accepts from a client. ES256 is the default. The WebCrypto ones (ES*, PS*, RS*, EdDSA with
- * Ed25519) can be non-extractable; ES256K, ML-DSA, SLH-DSA and the composites are held as bytes and are
- * always extractable.
+ * iya-sts accepts from a client. ES256 is the default. Who signs each is its row in
+ * `src/crypto/algorithms.js`: the `standard` ones (ES*, PS*, RS*, EdDSA with Ed25519) are WebCrypto keys
+ * that jose generates and that can be non-extractable; the `iya` ones (ES256K, ML-DSA, SLH-DSA and the
+ * composites) are held as bytes and are always extractable.
  */
-export const CLIENT_KEY_ALGS = SIGNING_ALGS;
+export const CLIENT_KEY_ALGS = Object.freeze([
+  'ES256', 'ES384', 'ES512', 'PS256', 'PS384', 'PS512', 'RS256', 'RS384', 'RS512', 'EdDSA',
+  'ES256K', 'ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87', 'SLH-DSA-SHA2-128s', 'SLH-DSA-SHAKE-128s',
+  'ML-DSA-44-ES256', 'ML-DSA-65-ES256', 'ML-DSA-65-ES384', 'ML-DSA-87-ES384',
+  'ML-DSA-44-Ed25519', 'ML-DSA-65-Ed25519', 'ML-DSA-87-Ed448',
+]);
 
 /**
  * The post-quantum algorithms iya-sts advertises for GNAP key proofs but refuses until
  * rcbj/iya-sts#2709. They are offered, and work with an AS that accepts them.
  */
-export const GNAP_PENDING_ALGS = PQ_SIGNING_ALGS;
+export const GNAP_PENDING_ALGS = Object.freeze(CLIENT_KEY_ALGS.filter((a) => /^(ML|SLH)-DSA-/.test(a)));
 
-/** WebCrypto parameters for signing with each JWS algorithm (RFC 9421 section 3.3.7). */
-const SIGN_PARAMS = {
-  ES256: { name: 'ECDSA', hash: 'SHA-256' },
-  ES384: { name: 'ECDSA', hash: 'SHA-384' },
-  ES512: { name: 'ECDSA', hash: 'SHA-512' },
-  PS256: { name: 'RSA-PSS', saltLength: 32 },
-  PS384: { name: 'RSA-PSS', saltLength: 48 },
-  PS512: { name: 'RSA-PSS', saltLength: 64 },
-  RS256: { name: 'RSASSA-PKCS1-v1_5' },
-  RS384: { name: 'RSASSA-PKCS1-v1_5' },
-  RS512: { name: 'RSASSA-PKCS1-v1_5' },
-  EdDSA: { name: 'Ed25519' },
-};
 const unsupported = (alg) => new TypeError(alg === 'Ed448'
   ? 'EdDSA with Ed448 is not offered: browsers\' WebCrypto has no Ed448 signing'
   : `Unsupported client key alg ${alg} (supported: ${CLIENT_KEY_ALGS.join(', ')})`);
@@ -107,23 +101,17 @@ export class ClientKey {
    */
   static async create({ alg = 'ES256', keyPair, secret, extractable = false } = {}) {
     if (!CLIENT_KEY_ALGS.includes(alg)) throw unsupported(alg);
-    if (BYTE_KEY_ALGS.includes(alg)) {
-      const held = await byteKey(alg, secret);
-      const thumbprint = await jwkThumbprint(held.publicJwk);
-      const key = new ClientKey(alg, undefined, { ...held.publicJwk, alg, kid: thumbprint }, thumbprint);
+    const provider = PROVIDERS[/** @type {'standard'|'iya'} */ (signerFor(alg))];
+    const held = await provider.createKey(alg, { keyPair, secret, extractable });
+    // RFC 7638 thumbprint: EC `crv kty x y`, RSA `e kty n`, OKP `crv kty x`, AKP (RFC 9964) `alg kty pub`.
+    const thumbprint = await calculateJwkThumbprint(held.publicJwk, 'sha256');
+    const key = new ClientKey(alg, held.privateKey, { ...held.publicJwk, alg, kid: thumbprint }, thumbprint);
+    if (held.secret) {
       key.#secret = held.secret;
       key.secret = held.secret;
-      key.extractable = true;
-      return key;
     }
-    // RSA-3072: iya-sts in product mode refuses a peer RSA key under 3072 bits (keys.peerRsaMinBits).
-    const pair = keyPair ?? await generateKeyPair(alg, { extractable, ...(/^(RS|PS)/.test(alg) ? { modulusLength: 3072 } : {}) });
-    const { kty, crv, x, y, n, e } = await exportJWK(pair.publicKey);
-    const bare = Object.fromEntries(Object.entries({ kty, crv, x, y, n, e }).filter(([, v]) => v !== undefined));
-    const thumbprint = await calculateJwkThumbprint(bare, 'sha256');
-    const key = new ClientKey(alg, pair.privateKey, { ...bare, alg, kid: thumbprint }, thumbprint);
-    key.keyPair = pair;
-    key.extractable = pair.privateKey.extractable === true;
+    key.keyPair = held.keyPair;
+    key.extractable = held.extractable;
     return key;
   }
 
@@ -159,8 +147,8 @@ export class ClientKey {
    * @returns {Promise<Uint8Array>}
    */
   async sign(data) {
-    if (this.#secret) return signBytes(this.alg, this.#secret, data);
-    return new Uint8Array(await crypto.subtle.sign(SIGN_PARAMS[this.alg], /** @type {CryptoKey} */ (this.#privateKey), data));
+    if (this.#secret) return PROVIDERS.iya.sign(this.alg, this.#secret, data);
+    return PROVIDERS.standard.sign(this.alg, this.#privateKey, data);
   }
 }
 
