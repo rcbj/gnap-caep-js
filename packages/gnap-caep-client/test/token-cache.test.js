@@ -629,6 +629,59 @@ describe('provider failures, unknown key ids, versions, shared keys, eviction', 
 });
 
 describe('review fixes', () => {
+  /** Two pages over one application store, during a key rotation: A knows k1 and k2 (writes k2), B only k1. */
+  const rotationPair = () => ({
+    A: new StaticCacheKeyProvider({ keys: { k1: rawBytes(32, 1), k2: rawBytes(32, 2) }, currentKid: 'k2', indexKey: rawBytes(32, 9) }),
+    B: new StaticCacheKeyProvider({ keys: { k1: rawBytes(32, 1) }, currentKid: 'k1', indexKey: rawBytes(32, 9) }),
+  });
+  const stubWorld = async () => {
+    clearDiscoveryCache();
+    const as = await createStubAS();
+    const managers = [];
+    const manager = async (store, opts = {}) => {
+      const client = await GNAPClient.discover({
+        grantEndpoint: as.grantEndpoint, finishUri: 'https://app.test/callback', access: ['ssf.read'], fetch: as.fetch,
+        transactionStore: new TransactionStore({ storage: null }),
+      });
+      const m = new AccountManager(client, { store, tabStore: new MemoryTokenStore(), broadcast: false, ...opts });
+      managers.push(m);
+      return m;
+    };
+    const add = async (m, sub) => {
+      const { url } = await m.addAccount();
+      return (await m.handleCallback(as.approve(url, sub))).account;
+    };
+    return { as, manager, add, close: () => managers.forEach((m) => m.close()) };
+  };
+  const quiet = async (fn) => {
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      return await fn();
+    } finally {
+      console.warn = warn;
+    }
+  };
+
+  it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {
+    const w = await stubWorld();
+    try {
+      const keys = rotationPair();
+      const shared = appStore();
+      const a = await (await w.manager(shared, { cacheKeyProvider: keys.A })).init();
+      await w.add(a, 'alice');
+      const before = JSON.stringify([...shared.map]);
+      const b = await w.manager(shared, { cacheKeyProvider: keys.B });
+      await assert.rejects(b.init(), (e) => e.code === 'cache_key_unavailable');
+      await assert.rejects(b.forget('acct-x'), (e) => e.code === 'cache_key_unavailable');
+      assert.equal(JSON.stringify([...shared.map]), before, 'nothing written');
+      await a.init();
+      assert.deepEqual(a.list().map((x) => x.sub), ['alice'], 'A still has every account');
+    } finally {
+      w.close();
+    }
+  });
+
   it('S4: an envelope whose base64url is not canonical is malformed, and deleted', async () => {
     const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
     const backing = new MemoryTokenStore();

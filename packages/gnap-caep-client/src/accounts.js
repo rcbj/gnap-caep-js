@@ -633,7 +633,9 @@ export class AccountManager extends Emitter {
   }
 
   async #read() {
-    const saved = await this.#store.get(this.#storeKey, { lifetimes: false });
+    // Strict: a list this page cannot read (a key id it does not have) is an error, never an empty list —
+    // read as empty, the next write would replace every account with none.
+    const saved = await this.#store.get(this.#storeKey, { lifetimes: false, strict: true });
     this.#accounts = new Map((saved?.accounts ?? []).map((a) => [a.key, a]));
   }
 

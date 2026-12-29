@@ -431,18 +431,23 @@ export class CacheStore {
    * read is deleted and comes back undefined. With `lifetimes` (the default), `lastUsedAt` is written
    * back at most once a minute, by compare-and-set.
    * @param {string} id
-   * @param {{ lifetimes?: boolean }} [opts]
+   * @param {{ lifetimes?: boolean, strict?: boolean }} [opts]
    * An entry under a key id the provider does not know is kept and read as undefined (during a rolling
    * rotation another page may know it). A provider that fails makes the read throw
    * (`cache_key_unavailable`) and keeps the entry. Only a malformed or unauthentic entry is deleted.
+   * With `strict`, an unknown key id throws `cache_key_unavailable` too, so a caller can tell it from absence.
    * @returns {Promise<{ value: any, version: string, createdAt: number, lastUsedAt: number }|{ expired: true }|undefined>}
    */
-  async read(id, { lifetimes = true } = {}) {
+  async read(id, { lifetimes = true, strict = false } = {}) {
     const slot = await this.slot(id);
     const raw = await this.#store.get(slot);
     if (raw === undefined || raw === null) return undefined;
     const opened = await this.#open(slot, raw);
-    if (opened === MISS) return undefined; // a key id this instance does not know (yet): kept
+    if (opened === MISS) {
+      // A key id this instance does not know (yet): kept. `strict` callers must not take it for absence.
+      if (strict) throw new GNAPClientError('The token cache holds an entry under a key this page does not have; the entry is kept', { code: 'cache_key_unavailable' });
+      return undefined;
+    }
     if (!opened) {
       // Malformed, or failed authentication: never readable by anybody.
       await this.#store.delete(slot);
@@ -469,7 +474,7 @@ export class CacheStore {
   /**
    * The value held for an id, or undefined (none, unreadable, or expired).
    * @param {string} id
-   * @param {{ lifetimes?: boolean }} [opts]
+   * @param {{ lifetimes?: boolean, strict?: boolean }} [opts]
    */
   async get(id, opts) {
     const e = await this.read(id, opts);
