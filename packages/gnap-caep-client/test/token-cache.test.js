@@ -973,8 +973,9 @@ describe('review fixes', () => {
         },
         defaultCacheKeyProvider: backing.defaultCacheKeyProvider,
       };
-      const later = await (await w.manager(store, { storeKey: 'page-later' })).init();
-      const old = await (await w.manager(store, { storeKey: 'page-old' })).init();
+      // No clock-skew tolerance here, so a sign-in a second after the iat counts as later (see the next test).
+      const later = await (await w.manager(store, { storeKey: 'page-later', retryClockSkewMs: 0 })).init();
+      const old = await (await w.manager(store, { storeKey: 'page-old', retryClockSkewMs: 0 })).init();
       const alice = await w.add(later, 'alice');
       await w.add(old, 'alice');
       await new Promise((res) => setTimeout(res, 1100)); // the SET's iat is in whole seconds
@@ -998,6 +999,26 @@ describe('review fixes', () => {
       assert.equal(later.get(alice.key).status, 'signed-in', 'the sign-in made after the event survives');
       assert.equal(old.get(alice.key).status, 'ended', 'the one made before it is ended');
       await r.stop();
+    } finally {
+      w.close();
+    }
+  });
+
+  it('a re-applied event also ends sign-ins up to retryClockSkewMs after its iat', async () => {
+    const w = await stubWorld();
+    try {
+      const reapplied = (a, afterMs) => ({ type: CAEP.SESSION_REVOKED, name: 'session-revoked', reapplied: true, jti: `r-${afterMs}`,
+        subject: Subject.issSub(a.iss, a.sub), iat: Math.floor((a.signedInAt - afterMs) / 1000) });
+      const run = async (opts, afterMs) => {
+        const m = await (await w.manager(new MemoryTokenStore(), opts)).init();
+        const a = await w.add(m, 'alice');
+        const held = m.get(a.key);
+        assert.equal(typeof held.signedInAt, 'number');
+        return (await m.revokeForEvent(reapplied(held, afterMs))).length;
+      };
+      assert.equal(await run({}, 30_000), 1, 'signed in 30 s after the iat: ended');
+      assert.equal(await run({}, 90_000), 0, 'signed in 90 s after it: survives');
+      assert.equal(await run({ retryClockSkewMs: 0 }, 30_000), 0, 'with the tolerance off, 30 s after survives');
     } finally {
       w.close();
     }

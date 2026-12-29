@@ -21,6 +21,7 @@ title: The token cache
 | Absolute lifetime | **30 days** after sign-in | `absoluteLifetime` (milliseconds, `0` = off) |
 | Single-flight rotation, compare-and-set write-back | **On** | — |
 | Revocation on Shared Signals | **Off** until the application calls `accounts.attachReceiver(receiver)`; then only the session-ending events (`DEFAULT_ENDING_EVENTS`) | `attachReceiver(receiver, { endOn })` |
+| Re-applied events: sign-ins after the SET's `iat` that are still ended | **60 seconds** of clock skew | `retryClockSkewMs` (on `AccountManager`, `0` = off) |
 | Redaction of tokens and keys | **On** | — |
 | Key-bound tokens | **On**, as before: GNAP access tokens are bound to the client key, and `requireBoundTokens` (default `true`) refuses a bearer token | `requireBoundTokens` (unchanged) |
 
@@ -143,7 +144,7 @@ accounts.attachReceiver(receiver, {
 
 Ending an account is how its cached tokens are removed: its grant is deleted from the shared cache, and the account stays listed as `ended` until `reauthenticate()` signs the person in again. No option removes the tokens and leaves the account signed in.
 
-`DEFAULT_ENDING_EVENTS` is the default list and `REVOKING_EVENTS` every event it can act on. An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` ends the accounts any event names, for a SET received another way. When a removal cannot be made (the account list or a grant cannot be read with this page's keys, or the store fails), the handler rejects, so the receiver does not acknowledge the SET and the transmitter sends it again, for `retryWindowMs` (15 minutes by default). After that the receiver reports it in `setErrs` and re-runs the handler itself, from its retry list, at the start of every later poll until it succeeds. A re-run ends only the accounts signed in at or before the SET's `iat`: a person who signed in again after the event was issued is not signed out by it. Applying an event a second time changes nothing. Nothing is attached unless the application calls `attachReceiver()`.
+`DEFAULT_ENDING_EVENTS` is the default list and `REVOKING_EVENTS` every event it can act on. An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` ends the accounts any event names, for a SET received another way. When a removal cannot be made (the account list or a grant cannot be read with this page's keys, or the store fails), the handler rejects, so the receiver does not acknowledge the SET and the transmitter sends it again, for `retryWindowMs` (15 minutes by default). After that the receiver reports it in `setErrs` and re-runs the handler itself, from its retry list, at the start of every later poll until it succeeds. A re-run ends only the accounts signed in at or before the SET's `iat`, plus `retryClockSkewMs` (60 seconds by default, `0` = off): a person who signed in again later than that is not signed out by it. The tolerance is there because the transmitter's clock and the browser's can differ, and signing a fresh sign-in out once more is the safer error than missing a revocation. Applying an event a second time changes nothing. Nothing is attached unless the application calls `attachReceiver()`.
 
 ## Pending grants
 

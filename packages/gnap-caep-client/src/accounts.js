@@ -67,6 +67,10 @@ const PROFILE_CLAIMS = ['iss', 'sub', 'uid', 'account', 'name', 'given_name', 'f
  *           unencrypted and one warning says so.
  * @property {number} [idleTimeout]       Milliseconds a grant may go unread before it is dropped. Default 24 h; 0 off.
  * @property {number} [absoluteLifetime]  Milliseconds after sign-in a grant is dropped. Default 30 days; 0 off.
+ * @property {number} [retryClockSkewMs]  When a receiver re-applies an event from its retry list, it ends the
+ *           accounts signed in up to this long after the SET's `iat` as well (the transmitter's clock and
+ *           this browser's can differ; signing a fresh sign-in out once more is the safer error than missing
+ *           a revocation). Default 60000; 0 off.
  */
 
 /**
@@ -131,6 +135,7 @@ export class AccountManager extends Emitter {
   constructor(client, {
     store, tabStore, storeKey = 'accounts', refreshSkewSec = 60, maxAccounts = 10, rememberSignedOutDays = 30,
     onActivate, onDeactivate, onLeave, broadcast = true, cacheKeyProvider, idleTimeout, absoluteLifetime,
+    retryClockSkewMs = 60_000,
   } = {}) {
     super();
     this.#client = client;
@@ -146,7 +151,7 @@ export class AccountManager extends Emitter {
     }
     this.#tabStore = tabStore ?? (globalThis.sessionStorage ? new WebStorageTokenStore({ prefix: 'gnap-caep-client:tab:' }) : new MemoryTokenStore());
     this.#storeKey = storeKey;
-    this.#opts = { maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave };
+    this.#opts = { maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave, retryClockSkewMs };
     this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec });
     this.#tokens.on('rotated', (key, ts) => { this.#onRotated(key, ts).catch(() => {}); });
     this.#tokens.on('expired', (key) => { this.end(key, 'Its access token could not be renewed.').catch(() => {}); });
@@ -545,7 +550,7 @@ export class AccountManager extends Emitter {
    * keys, or the store fails — so a receiver does not acknowledge the SET and the transmitter sends it
    * again. Applying an event twice is harmless: an account already ended is left alone. An event the
    * receiver re-applies from its retry list (`evt.reapplied`) ends only accounts signed in at or before
-   * the SET's `iat`: a sign-in made after the event was issued is not ended by it.
+   * the SET's `iat` plus `retryClockSkewMs`: a sign-in made later than that is not ended by it.
    * @param {import('./caep/ssf-receiver.js').SecurityEvent} evt
    * @returns {Promise<Account[]>} The accounts ended.
    */
@@ -562,7 +567,7 @@ export class AccountManager extends Emitter {
       targets = this.accountsForSubject(subject.user).filter(live);
     }
     if (evt?.reapplied && Number.isFinite(evt.iat)) {
-      const issued = evt.iat * 1000;
+      const issued = evt.iat * 1000 + Math.max(0, Number(this.#opts.retryClockSkewMs) || 0);
       targets = targets.filter((a) => (a.signedInAt ?? a.addedAt ?? 0) <= issued);
     }
     const ended = [];
