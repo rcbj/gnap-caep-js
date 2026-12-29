@@ -161,6 +161,7 @@ export class AccountManager extends Emitter {
    * leaves the tab with no active account and is emitted as "activation_error".
    */
   async init() {
+    await this.#dropLegacy();
     const forgetBefore = Date.now() - this.#opts.rememberSignedOutDays * 86_400_000;
     await this.#mutate(() => {
       for (const a of [...this.#accounts.values()]) {
@@ -575,6 +576,25 @@ export class AccountManager extends Emitter {
   // ---------------------------------------------------------------------------
 
   #tabKey() { return `active:${this.#storeKey}`; }
+
+  /**
+   * An earlier version kept the account list in clear at the raw `storeKey`, and each grant in clear at
+   * the raw account key. Those entries are never read again (the slots are HMAC-named now), so they are
+   * deleted, under the list's lock, the first time a page loads: the people they name sign in again.
+   */
+  async #dropLegacy() {
+    const backing = this.#store.backing;
+    const isLegacy = (v) => !!v && typeof v === 'object' && !('v' in v) && Array.isArray(v.accounts);
+    if (!isLegacy(await backing.get(this.#storeKey))) return;
+    await withLock(`gnap-caep-client:${this.#storeKey}`, async () => {
+      const legacy = await backing.get(this.#storeKey);
+      if (!isLegacy(legacy)) return;
+      for (const a of legacy.accounts) {
+        if (typeof a?.key === 'string' && /^acct-[A-Za-z0-9_-]+$/.test(a.key)) await backing.delete(a.key);
+      }
+      await backing.delete(this.#storeKey);
+    });
+  }
 
   #mustGet(key) {
     const a = this.#accounts.get(key);

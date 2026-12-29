@@ -852,6 +852,28 @@ describe('review fixes', () => {
     }
   });
 
+  it('deletes the account list and grants an earlier version kept in clear, on first load', async () => {
+    const w = await stubWorld();
+    try {
+      const backing = new MemoryTokenStore();
+      backing.set('accounts', { accounts: [{ key: 'acct-old1', iss: 'https://as.test', sub: 'old', status: 'signed-in', addedAt: 1, lastUsedAt: 1 },
+        { key: 'acct-old2', iss: 'https://as.test', sub: 'old2', status: 'signed-out', addedAt: 2, lastUsedAt: 2 }] });
+      backing.set('acct-old1', grant().serialize());
+      backing.set('acct-old2', grant().serialize());
+      backing.set('unrelated', { kept: true });
+      const m = await (await w.manager(backing)).init();
+      for (const k of ['accounts', 'acct-old1', 'acct-old2']) assert.equal(backing.get(k), undefined, k);
+      assert.deepEqual(backing.get('unrelated'), { kept: true }, 'nothing it did not name');
+      assert.doesNotMatch(JSON.stringify(backing.keys().map((k) => backing.get(k))), SECRETS, 'no token left in clear');
+      assert.deepEqual(m.list(), []);
+      await w.add(m, 'alice');
+      await m.init();
+      assert.deepEqual(m.list().map((x) => x.sub), ['alice'], 'the new list is untouched by a later load');
+    } finally {
+      w.close();
+    }
+  });
+
   it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {
     const w = await stubWorld();
     try {

@@ -85,13 +85,13 @@ So a key service is a callback, not a dependency: `current()` and `byId()` can a
 
 A store is never keyed by the raw account key or the account list's name. The slot is `base64url(HMAC-SHA-256(indexKey, namespace + "\n" + id))`, or `base64url(SHA-256(…))` for an application store with no provider. The namespace is `gnap-caep-client:<storeKey>` for `AccountManager` (default `gnap-caep-client:accounts`) and `gnap-caep-client:tokens` for a `TokenManager` of its own.
 
-**Upgrading changes every slot name**, so grants cached by an earlier version are not found: each person signs in once again.
+**Upgrading changes every slot name**, so grants cached by an earlier version are not found: each person signs in once again. The first time `AccountManager.init()` runs, it deletes the account list an earlier version kept in clear and the grants that list names, so no token stays behind in clear.
 
 ## Lifetimes, checked at read
 
 Each entry carries `createdAt` (the sign-in) and `lastUsedAt`. A read finds it expired when `idleTimeout` milliseconds have passed since `lastUsedAt` (default 24 hours) or `absoluteLifetime` since `createdAt` (default 30 days); `0` turns either off. An expired entry is deleted and reported as no session: `TokenManager` emits `expired`, and `AccountManager` ends the account (status `ended`; `reauthenticate()` signs the person in again). A rotation keeps `createdAt`; a new sign-in starts it again.
 
-There are no timers for this. `lastUsedAt` is written back at most once a minute, by compare-and-set, so reads stay cheap. A dormant account (one no tab has active) is not read, so it reaches its idle timeout after a day unused.
+There are no timers for this. `lastUsedAt` is written back at most once a minute, by compare-and-set and under the same Web Lock rotations hold. It is skipped while that lock is taken, so reads stay cheap and never race a rotation. A dormant account (one no tab has active) is not read, so it reaches its idle timeout after a day unused.
 
 ## The size bound
 
@@ -133,7 +133,7 @@ accounts.attachReceiver(receiver, {
 
 Ending an account is how its cached tokens are removed: its grant is deleted from the shared cache, and the account stays listed as `ended` until `reauthenticate()` signs the person in again. No option removes the tokens and leaves the account signed in.
 
-`DEFAULT_ENDING_EVENTS` is the default list and `REVOKING_EVENTS` every event it can act on. An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` ends the accounts any event names, for a SET received another way. Nothing is attached unless the application calls `attachReceiver()`.
+`DEFAULT_ENDING_EVENTS` is the default list and `REVOKING_EVENTS` every event it can act on. An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` ends the accounts any event names, for a SET received another way. When a removal cannot be made (the account list or a grant cannot be read with this page's keys, or the store fails), the handler rejects, so the receiver does not acknowledge the SET and the transmitter sends it again. Applying an event a second time changes nothing. Nothing is attached unless the application calls `attachReceiver()`.
 
 ## Pending grants
 
