@@ -151,3 +151,72 @@ describe('standard and iya providers at the same time', () => {
     }
   });
 });
+
+describe('base64url segments are decoded strictly', () => {
+  const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  /** The same octets with the last character's lowest unused bit set: a non-canonical spelling. */
+  const nonCanonical = (s) => {
+    assert.notEqual(s.length % 4, 0, 'a value whose last character has unused bits');
+    const t = s.slice(0, -1) + ALPHABET[ALPHABET.indexOf(s.at(-1)) ^ 1];
+    assert.deepEqual(Buffer.from(t, 'base64url'), Buffer.from(s, 'base64url'), 'a lenient decoder reads the same octets');
+    return t;
+  };
+  const vector = (name) => vectors.find((v) => v.file === `jws/${name}.json`).data;
+  const verify = (token, jwks) => verifyJwt(token, createLocalJWKSet(jwks), { algorithms: ASYMMETRIC_JWS_ALGS });
+  const withSegment = (token, i, f) => token.split('.').map((s, j) => (j === i ? f(s) : s)).join('.');
+
+  // standard: ES256, EdDSA with Ed25519; iya: ES256K, ML-DSA-44, SLH-DSA, a composite.
+  const cases = [
+    ['ES256', 'standard', 2], ['EdDSA-ed25519', 'standard', 2], ['EdDSA-ed25519', 'standard', 0], ['ES256', 'standard', 1],
+    ['ES256K', 'iya', 2], ['ML-DSA-44', 'iya', 2], ['SLH-DSA-SHA2-128s', 'iya', 2], ['ML-DSA-44-ES256-draft07', 'iya', 2],
+    ['ES256K', 'iya', 0], ['ML-DSA-44', 'iya', 1],
+  ];
+  const SEGMENT = ['protected header', 'payload', 'signature'];
+  for (const [name, provider, i] of cases) {
+    it(`${name} (${provider}): a ${SEGMENT[i]} with non-zero unused bits is refused`, async () => {
+      const v = vector(name);
+      assert.equal((await verify(v.token, v.jwks)).payload.jti, v.payload.jti);
+      await assert.rejects(verify(withSegment(v.token, i, nonCanonical), v.jwks));
+    });
+  }
+
+  for (const [name, provider] of [['ES256', 'standard'], ['ML-DSA-44', 'iya']]) {
+    it(`${name} (${provider}): padding, a character outside the alphabet and an impossible length are refused in every segment`, async () => {
+      const v = vector(name);
+      for (const i of [0, 1, 2]) {
+        await assert.rejects(verify(withSegment(v.token, i, (s) => `${s}=`), v.jwks), errorsLike);
+        await assert.rejects(verify(withSegment(v.token, i, (s) => `${s.slice(0, 4)}+${s.slice(5)}`), v.jwks), errorsLike);
+        await assert.rejects(verify(withSegment(v.token, i, (s) => s + 'A'.repeat((5 - (s.length % 4)) % 4 || 4)), v.jwks), errorsLike);
+      }
+    });
+  }
+
+  for (const [name, provider, member] of [['ES256', 'standard', 'x'], ['ES256', 'standard', 'y'], ['EdDSA-ed25519', 'standard', 'x'], ['ES256K', 'iya', 'y'], ['ML-DSA-44', 'iya', 'pub']]) {
+    it(`${name} (${provider}): a key whose "${member}" is not canonical is not used`, async () => {
+      const v = vector(name);
+      const key = v.jwks.keys[0];
+      const jwks = { keys: [{ ...key, [member]: nonCanonical(key[member]) }] };
+      await assert.rejects(verify(v.token, jwks), (e) => e.code === 'ERR_JWKS_NO_MATCHING_KEY');
+      // A canonical copy of the same key, published beside it, is still used.
+      assert.equal((await verify(v.token, { keys: [...jwks.keys, key] })).payload.jti, v.payload.jti);
+    });
+  }
+
+  it('verifySignatureBytes refuses a key whose members are not canonical, standard and iya', async () => {
+    for (const alg of ['ES256', 'ML-DSA-44']) {
+      const key = await ClientKey.create({ alg });
+      const data = new TextEncoder().encode('"@method": POST');
+      const sig = await key.sign(data);
+      assert.equal(await verifySignatureBytes(alg, key.publicJwk, data, sig), true, alg);
+      const member = alg === 'ES256' ? 'x' : 'pub';
+      if (key.publicJwk[member].length % 4 === 0) continue;
+      const bent = { ...key.publicJwk, [member]: nonCanonical(key.publicJwk[member]) };
+      assert.equal(await verifySignatureBytes(alg, bent, data, sig), false, alg);
+    }
+  });
+});
+
+/** @param {any} e */
+function errorsLike(e) {
+  return typeof e?.code === 'string' && e.code.startsWith('ERR_J');
+}

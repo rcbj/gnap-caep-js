@@ -1,4 +1,4 @@
-import { base64url, decodeProtectedHeader, errors, UnsecuredJWT } from 'jose';
+import { base64url, createLocalJWKSet, decodeProtectedHeader, errors, UnsecuredJWT } from 'jose';
 import { rowsFor, verifiedByStandard, verifierFor } from './crypto/algorithms.js';
 import { PROVIDERS } from './crypto/providers.js';
 
@@ -15,11 +15,25 @@ import { PROVIDERS } from './crypto/providers.js';
  *   and `key_ops`, has the row's provider check the signature with each, and has jose check the claims
  *   (`UnsecuredJWT.decode` on the verified payload) with the same options and error classes.
  *
+ * Base64url is decoded strictly above both providers (RFC 7515 section 2, RFC 4648 section 3.5): each of
+ * the three segments, before dispatch, and every key member a key is used by (`x`, `y`, `n`, `e`, `pub`).
+ * The canonical alphabet only, no padding, no impossible length, and the value must be what its own bytes
+ * encode to, so a value with non-zero unused trailing bits is refused rather than read as its neighbour.
+ *
  * Errors are jose's own classes, so callers map them the same way whichever provider ran.
  */
 
 /** jose's whole-JWT path: only the `standard` provider has one. */
 const joseVerifyJwt = /** @type {NonNullable<import('./crypto/providers.js').JoseProvider['verifyJwt']>} */ (PROVIDERS.standard.verifyJwt);
+/** The base64url members of a public JWK, each of which must be canonical for the key to be used. */
+const KEY_MEMBERS = ['x', 'y', 'n', 'e', 'pub'];
+/**
+ * Per caller's key source, jose's own key selection over the canonical keys of the set it last held, and
+ * that set's JSON (jose's `jwks()` returns a fresh copy each time, so the content is what is compared). A
+ * race fills it twice with equal values, which is harmless.
+ * @type {WeakMap<object, { json: string, local: ReturnType<typeof createLocalJWKSet> }>}
+ */
+const canonicalSets = new WeakMap();
 const NONE_HEADER = base64url.encode(JSON.stringify({ alg: 'none' }));
 const utf8 = new TextEncoder();
 
@@ -35,6 +49,10 @@ export async function verifyJwt(token, keySource, options = {}) {
   if (typeof token !== 'string') throw new errors.JWSInvalid('Compact JWS must be a string');
   const parts = token.split('.');
   if (parts.length !== 3) throw new errors.JWSInvalid('Invalid Compact JWS');
+  // Strict base64url for every segment, whichever provider verifies the token.
+  decodeSegment(parts[0], 'protected header');
+  decodeSegment(parts[1], 'payload');
+  decodeSegment(parts[2], 'signature');
   let header;
   try {
     header = decodeProtectedHeader(token);
@@ -43,7 +61,7 @@ export async function verifyJwt(token, keySource, options = {}) {
   }
   const { alg } = header;
   if (typeof alg !== 'string' || !rowsFor(alg).length || verifiedByStandard(alg)) {
-    return joseVerifyJwt(token, keySource, options);
+    return joseVerifyJwt(token, canonicalKeys(keySource), options);
   }
   if (options.algorithms && !options.algorithms.includes(alg)) {
     throw new errors.JOSEAlgNotAllowed('"alg" (Algorithm) Header Parameter value not allowed');
@@ -54,7 +72,7 @@ export async function verifyJwt(token, keySource, options = {}) {
   const keys = await selectKeys(keySource, header);
   // EdDSA with Ed25519 keys only: every key's row is `standard`, so jose's own path, unchanged.
   if (keys.every((k) => verifierFor(alg, k) === 'standard')) {
-    return joseVerifyJwt(token, keySource, options);
+    return joseVerifyJwt(token, canonicalKeys(keySource), options);
   }
 
   const signature = decodeSegment(parts[2], 'signature');
@@ -92,13 +110,64 @@ function normalizeTyp(typ) {
 function decodeSegment(value, what) {
   let bytes;
   try {
-    if (!/^[A-Za-z0-9_-]*$/.test(value)) throw new Error('not base64url');
+    if (!/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1) throw new Error('not base64url');
     bytes = base64url.decode(value);
   } catch (cause) {
     throw new errors.JWSInvalid(`Failed to base64url decode the ${what}`, { cause });
   }
   if (base64url.encode(bytes) !== value) throw new errors.JWSInvalid(`The ${what} is not canonical base64url`);
   return bytes;
+}
+
+/**
+ * Whether a string is canonical base64url: the URL-safe alphabet, no padding, a possible length, and
+ * exactly what its own bytes encode to.
+ * @param {unknown} value
+ */
+function isCanonical(value) {
+  if (typeof value !== 'string' || !/^[A-Za-z0-9_-]*$/.test(value) || value.length % 4 === 1) return false;
+  try {
+    return base64url.encode(base64url.decode(value)) === value;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether every base64url member a JWK carries is canonical.
+ * @param {Record<string, any>} jwk
+ */
+function hasCanonicalMembers(jwk) {
+  return KEY_MEMBERS.every((m) => jwk[m] === undefined || isCanonical(jwk[m]));
+}
+
+/**
+ * The key source jose's `jwtVerify` is given: the caller's JWK Set, loaded and refreshed by its own rules
+ * (the call to it does that, and picks a key as before), then jose's own selection again over only the
+ * keys whose members are canonical. A key source that is not a jose JWK Set is passed through as it is.
+ * @param {any} keySource
+ */
+function canonicalKeys(keySource) {
+  if (typeof keySource !== 'function' || typeof keySource.jwks !== 'function') return keySource;
+  /** @param {any} header @param {any} token */
+  return async (header, token) => {
+    try {
+      await keySource(header, token);
+    } catch (err) {
+      // Several keys fit: a non-canonical copy among them may be what made the choice ambiguous, so the
+      // canonical keys decide. Anything else (no key, a set that could not be fetched) is the answer.
+      if (!(err instanceof errors.JWKSMultipleMatchingKeys)) throw err;
+    }
+    const set = keySource.jwks();
+    const json = JSON.stringify(set ?? null);
+    let held = canonicalSets.get(keySource);
+    if (held?.json !== json) {
+      const keys = (Array.isArray(set?.keys) ? set.keys : []).filter((k) => k && typeof k === 'object' && hasCanonicalMembers(k));
+      held = { json, local: createLocalJWKSet({ keys }) };
+      canonicalSets.set(keySource, held);
+    }
+    return held.local(header, token);
+  };
 }
 
 /** @param {unknown} value */
@@ -138,6 +207,7 @@ async function selectKeys(keySource, header) {
   /** @param {Record<string, any>} jwk */
   const usable = (jwk) => jwk && typeof jwk === 'object'
     && keyFitsAlg(jwk, alg)
+    && hasCanonicalMembers(jwk)
     && (kid === undefined || jwk.kid === kid)
     && (jwk.use === undefined || jwk.use === 'sig')
     && (jwk.key_ops === undefined || (Array.isArray(jwk.key_ops) && jwk.key_ops.includes('verify')));
@@ -166,6 +236,7 @@ async function selectKeys(keySource, header) {
 export async function verifySignatureBytes(alg, jwk, input, sig) {
   try {
     if (!jwk || typeof jwk !== 'object' || (jwk.alg !== undefined && jwk.alg !== alg)) return false;
+    if (!hasCanonicalMembers(jwk)) return false;
     // Where jose does not select the key (an algorithm with an `iya` row), the key must fit it here.
     if (rowsFor(alg).length && !verifiedByStandard(alg) && !keyFitsAlg(jwk, alg)) return false;
     if (jwk.kty === 'RSA' && Math.ceil((decodeKeyMember(jwk.n)?.length ?? 0) * 8) < 2048) return false;
