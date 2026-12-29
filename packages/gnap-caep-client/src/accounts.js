@@ -1,3 +1,5 @@
+import { CacheStore } from './cache.js';
+import { CAEP, RISC } from './caep/constants.js';
 import { subjectMatches } from './caep/subjects.js';
 import { GNAPClientError } from './errors.js';
 import { GrantSet } from './grant-set.js';
@@ -58,7 +60,22 @@ const PROFILE_CLAIMS = ['iss', 'sub', 'uid', 'account', 'name', 'given_name', 'f
  * @property {AccountHook} [onLeave]  Runs before an account's grant is dropped by `signOut()` or `end()`
  *           (e.g. to delete its CAEP stream while its token still works).
  * @property {boolean} [broadcast]  Tell this origin's other tabs about changes (BroadcastChannel). Default true.
+ * @property {import('./cache.js').CacheKeyProvider} [cacheKeyProvider]  The keys a `store` of the application's
+ *           own is encrypted with. The library's stores bring a non-extractable key of their own, so this is
+ *           needed only for a store that is not one of them; without it such a store's entries stay
+ *           unencrypted and one warning says so.
+ * @property {number} [idleTimeout]       Milliseconds a grant may go unread before it is dropped. Default 24 h; 0 off.
+ * @property {number} [absoluteLifetime]  Milliseconds after sign-in a grant is dropped. Default 30 days; 0 off.
  */
+
+/**
+ * The Shared Signals events `attachReceiver()` acts on by ending the accounts they name: each says the
+ * grant, the credential it was approved with, or the account itself can no longer be relied on.
+ */
+export const REVOKING_EVENTS = Object.freeze([
+  CAEP.SESSION_REVOKED, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE,
+  RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE, RISC.IDENTIFIER_CHANGED,
+]);
 
 /**
  * Every person signed in through one GNAP client in this browser, with ONE active account per tab.
@@ -84,6 +101,7 @@ const PROFILE_CLAIMS = ['iss', 'sub', 'uid', 'account', 'name', 'given_name', 'f
 export class AccountManager extends Emitter {
   #client;
   #tokens;
+  /** @type {CacheStore} */
   #store;
   #tabStore;
   #storeKey;
@@ -101,14 +119,16 @@ export class AccountManager extends Emitter {
    */
   constructor(client, {
     store, tabStore, storeKey = 'accounts', refreshSkewSec = 60, maxAccounts = 10, rememberSignedOutDays = 30,
-    onActivate, onDeactivate, onLeave, broadcast = true,
+    onActivate, onDeactivate, onLeave, broadcast = true, cacheKeyProvider, idleTimeout, absoluteLifetime,
   } = {}) {
     super();
     this.#client = client;
     // Tokens at rest need a sender constraint. GNAP tokens are bound to the client key unless the AS issued
     // a bearer token, which `requireBoundTokens` (the default) refuses.
     const bound = client.config?.requireBoundTokens !== false;
-    this.#store = store ?? (bound && typeof indexedDB !== 'undefined' ? new IndexedDBTokenStore() : new MemoryTokenStore());
+    const backing = store ?? (bound && typeof indexedDB !== 'undefined' ? new IndexedDBTokenStore() : new MemoryTokenStore());
+    // One CacheStore for the account list and every grant: encrypted, with HMAC-named slots (cache.js).
+    this.#store = new CacheStore(backing, { cacheKeyProvider, idleTimeout, absoluteLifetime, namespace: `gnap-caep-client:${storeKey}` });
     if (store && !bound && !(store instanceof MemoryTokenStore)) {
       console.warn('[gnap-caep-client] AccountManager: bearer tokens may be kept in persistent browser storage. '
         + 'Any script in the page can read them and use them anywhere; keep requireBoundTokens on or use MemoryTokenStore.');
@@ -457,6 +477,53 @@ export class AccountManager extends Emitter {
     this.emit('change');
   }
 
+  /**
+   * Ends, through the shared cache (so every tab sees it), the accounts a Shared Signals event on
+   * `receiver` names, for each event in `REVOKING_EVENTS`: CAEP `session-revoked`, `credential-change` and
+   * `token-claims-change`; RISC `sessions-revoked`, `account-disabled`, `account-purged`,
+   * `credential-compromise` and `identifier-changed`. An event naming a grant or token
+   * (`gnap-grant:` / `gnap-token:` in a complex subject's `session`) ends only the account holding it; one
+   * naming only the person ends each of that person's accounts; a `session-revoked` about the authorization
+   * server's own sign-on session (a session this page never learns) ends the accounts of the `user` it
+   * names. An event naming nobody signed in here changes nothing.
+   *
+   * Nothing is attached unless this is called. The receiver's other handlers still run. Returns a function
+   * that detaches the handlers again.
+   * @param {import('./caep/ssf-receiver.js').SSFReceiver} receiver
+   * @param {{ events?: string[] }} [opts]  Default `REVOKING_EVENTS`.
+   * @returns {() => void}
+   */
+  attachReceiver(receiver, { events = REVOKING_EVENTS } = {}) {
+    const handler = (evt) => this.revokeForEvent(evt);
+    for (const type of events) receiver.onEvent(type, handler);
+    return () => {
+      for (const type of events) receiver.off(type, handler);
+    };
+  }
+
+  /**
+   * Ends the accounts a security event names, as `attachReceiver()` does; for SETs received another way.
+   * @param {import('./caep/ssf-receiver.js').SecurityEvent} evt
+   * @returns {Promise<Account[]>} The accounts ended.
+   */
+  async revokeForEvent(evt) {
+    await this.#load();
+    const live = (a) => a.status === 'signed-in' || a.status === 'tokens-missing';
+    const subject = evt?.subject;
+    let targets = subject ? this.accountsForSubject(subject).filter(live) : [];
+    if (!targets.length && evt?.type === CAEP.SESSION_REVOKED && subject?.format === 'complex' && subject.user
+      && subject.session?.format === 'opaque' && !/^gnap-(grant|token):/.test(String(subject.session.id ?? ''))) {
+      targets = this.accountsForSubject(subject.user).filter(live);
+    }
+    const ended = [];
+    for (const a of targets) {
+      const reason = evt.reasonUser?.en ?? `Ended by a ${evt.name ?? 'security'} event.`;
+      const after = await this.end(a.key, reason);
+      if (after) ended.push(after);
+    }
+    return ended;
+  }
+
   /** Cancels rotation timers and stops listening to other tabs (call on shutdown). */
   close() {
     this.#tokens.close();
@@ -551,7 +618,7 @@ export class AccountManager extends Emitter {
   }
 
   async #read() {
-    const saved = await this.#store.get(this.#storeKey);
+    const saved = await this.#store.get(this.#storeKey, { lifetimes: false });
     this.#accounts = new Map((saved?.accounts ?? []).map((a) => [a.key, a]));
   }
 

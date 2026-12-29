@@ -1,0 +1,626 @@
+// The token cache's protection at rest (docs/token-cache.md): encrypted entries, HMAC-named slots, key
+// providers, lifetimes checked at read, rotation written back by compare-and-set, revocation on Shared
+// Signals, and redaction.
+import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
+import { afterEach, beforeEach, describe, it } from 'node:test';
+import {
+  AccountManager, CacheStore, CAEP, clearDiscoveryCache, GNAPClient, GNAPClientError, GNAPError, GrantSet,
+  IndexedDBCacheKeyProvider, MemoryTokenStore, RandomCacheKeyProvider, REVOKING_EVENTS, RISC, StaticCacheKeyProvider,
+  Subject, TokenManager, TransactionStore, WebStorageTokenStore,
+} from '../src/index.js';
+import { resetPlaintextWarning } from '../src/cache.js';
+import { createStubAS } from './stub-as.js';
+
+const SECRET_AT = 'at-SECRET-access-token-value';
+const SECRET_MT = 'mt-SECRET-management-token';
+const SECRET_CT = 'ct-SECRET-continuation-token';
+const SECRETS = /SECRET|eyJ/;
+
+let counter = 0;
+/** A grant as a GNAP rotation would give it, with recognisable token values. */
+function grant(extra = {}) {
+  counter++;
+  return new GrantSet({
+    access_token: `${SECRET_AT}-${counter}`, expires_in: 600, grant_id: `g-${extra.grant ?? 1}`,
+    manage: { uri: 'https://as.test/gnap/token/h', access_token: { value: `${SECRET_MT}-${counter}` } },
+    continue: { uri: 'https://as.test/gnap/continue/g', access_token: { value: SECRET_CT } },
+    subject: { sub_ids: [{ format: 'opaque', id: 'u1' }], assertions: [{ format: 'id_token', value: 'eyJhbGciOi.x.y' }] },
+    ...extra.fields,
+  }, { iss: 'https://as.test', sub: 'alice' });
+}
+
+/** A client that only rotates and revokes, as TokenManager uses one; `rotateHook` runs inside a rotation. */
+function fakeClient({ rotateHook } = {}) {
+  const client = {
+    rotations: 0, revoked: [], gate: undefined,
+    async rotate(ts) {
+      client.rotations++;
+      if (client.gate) await client.gate;
+      if (rotateHook) await rotateHook(ts);
+      return grant({ grant: ts.grant_id?.slice(2) });
+    },
+    async revokeToken(ts) { client.revoked.push(ts.access_token); },
+    async revokeGrant() { return true; },
+  };
+  return client;
+}
+
+/** A plain Map-backed store with no compareAndSet: what an application might supply. */
+function appStore() {
+  const map = new Map();
+  return { map, get: (k) => map.get(k), set: (k, v) => { map.set(k, v); }, delete: (k) => { map.delete(k); } };
+}
+
+/** A Web Storage stand-in, for WebStorageTokenStore. */
+function fakeStorage() {
+  const m = new Map();
+  return {
+    m,
+    get length() { return m.size; },
+    key: (i) => [...m.keys()][i] ?? null,
+    getItem: (k) => (m.has(k) ? m.get(k) : null),
+    setItem: (k, v) => { m.set(k, String(v)); },
+    removeItem: (k) => { m.delete(k); },
+  };
+}
+
+/** Starts every caller at once, after all of them are ready. */
+async function barrier(n, fn) {
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const runs = Array.from({ length: n }, (_, i) => gate.then(() => fn(i)));
+  release();
+  return Promise.allSettled(runs);
+}
+
+const rawBytes = (n, fill) => new Uint8Array(n).fill(fill);
+
+describe('encrypted entries and hashed slots', () => {
+  it('keeps the library memory store\'s entries as AES-GCM envelopes at HMAC-named slots', async () => {
+    const backing = new MemoryTokenStore();
+    const tm = new TokenManager(fakeClient(), { store: backing, autoRefresh: false });
+    const ts = await tm.set('acct-alice', grant());
+    assert.equal(tm.cache.encrypted, true);
+    const slots = backing.keys();
+    assert.equal(slots.length, 1);
+    assert.notEqual(slots[0], 'acct-alice', 'never the raw id');
+    assert.match(slots[0], /^[A-Za-z0-9_-]{43}$/, 'base64url HMAC-SHA-256');
+    const env = backing.get(slots[0]);
+    assert.deepEqual(Object.keys(env).sort(), ['ct', 'kid', 'nonce', 'v', 'version']);
+    assert.equal(env.v, 1);
+    assert.doesNotMatch(JSON.stringify(env), SECRETS, 'no token at rest');
+    assert.equal((await tm.get('acct-alice')).access_token, ts.access_token);
+  });
+
+  it('uses a fresh nonce for every write', async () => {
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing);
+    const nonces = new Set();
+    for (let i = 0; i < 20; i++) {
+      await cache.set('k', { n: i });
+      nonces.add(backing.get(backing.keys()[0]).nonce);
+    }
+    assert.equal(nonces.size, 20);
+  });
+
+  it('reads an envelope moved to another slot, namespace or altered as no entry, and deletes it', async () => {
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing);
+    await cache.set('a', { who: 'a' });
+    await cache.set('b', { who: 'b' });
+    const [sa, sb] = [await cache.slot('a'), await cache.slot('b')];
+    backing.set(sb, backing.get(sa));
+    assert.equal(await cache.get('b'), undefined, 'bound to its slot');
+    assert.equal(backing.get(sb), undefined, 'and deleted');
+
+    const other = new CacheStore(backing, { namespace: 'elsewhere' });
+    const so = await other.slot('a');
+    backing.set(so, backing.get(sa));
+    assert.equal(await other.get('a'), undefined, 'bound to its namespace');
+
+    const env = backing.get(sa);
+    const ct = env.ct.slice(0, -2) + (env.ct.endsWith('AA') ? 'AB' : 'AA');
+    backing.set(sa, { ...env, ct });
+    assert.equal(await cache.get('a'), undefined, 'authenticated');
+    assert.equal(backing.get(sa), undefined);
+
+    await cache.set('a', { who: 'a' });
+    backing.set(sa, { ...backing.get(sa), version: 1 });
+    assert.equal(await cache.get('a'), undefined, 'the clear version must be the sealed one');
+  });
+
+  it('treats a plaintext (legacy) entry as no session when a key is configured, and deletes it', async () => {
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing);
+    const slot = await cache.slot('acct-x');
+    backing.set(slot, grant().serialize());
+    assert.equal(await cache.get('acct-x'), undefined);
+    assert.equal(backing.get(slot), undefined);
+    backing.set(slot, { v: 0, version: 1, createdAt: Date.now(), lastUsedAt: Date.now(), value: { a: 1 } });
+    assert.equal(await cache.get('acct-x'), undefined, 'a plaintext envelope too');
+  });
+
+  it('shares one key between every manager over one memory store, and none with another store', async () => {
+    const backing = new MemoryTokenStore();
+    const a = new TokenManager(fakeClient(), { store: backing, autoRefresh: false });
+    const b = new TokenManager(fakeClient(), { store: backing, autoRefresh: false });
+    const ts = await a.set('k', grant());
+    assert.equal((await b.get('k')).access_token, ts.access_token);
+    const elsewhere = new MemoryTokenStore();
+    for (const s of backing.keys()) elsewhere.set(s, backing.get(s));
+    const c = new TokenManager(fakeClient(), { store: elsewhere, autoRefresh: false });
+    assert.equal(await c.get('k'), undefined, 'another store\'s key cannot read it');
+  });
+
+  it('encrypts WebStorageTokenStore entries with the IndexedDB-held key, in memory where IndexedDB is missing', async () => {
+    const storage = fakeStorage();
+    const store = new WebStorageTokenStore({ storage });
+    const tm = new TokenManager(fakeClient(), { store, autoRefresh: false });
+    const ts = await tm.set('acct', grant());
+    assert.equal(tm.cache.encrypted, true);
+    for (const v of storage.m.values()) assert.doesNotMatch(v, SECRETS);
+    for (const k of storage.m.keys()) assert.doesNotMatch(k, /acct/);
+    assert.equal((await tm.get('acct')).access_token, ts.access_token);
+    assert.equal(await IndexedDBCacheKeyProvider.shared().inMemory(), true, 'Node.js has no IndexedDB here');
+  });
+});
+
+describe('key providers', () => {
+  let warnings;
+  let warn;
+  beforeEach(() => {
+    resetPlaintextWarning();
+    warnings = [];
+    warn = console.warn;
+    console.warn = (...a) => warnings.push(a.join(' '));
+  });
+  afterEach(() => { console.warn = warn; });
+
+  it('keeps an application store\'s entries as before (unencrypted) with no provider, warning once', async () => {
+    const s = appStore();
+    const tm = new TokenManager(fakeClient(), { store: s, autoRefresh: false });
+    const ts = await tm.set('k', grant());
+    new TokenManager(fakeClient(), { store: appStore(), autoRefresh: false });
+    assert.equal(tm.cache.encrypted, false);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /cacheKeyProvider/);
+    const [slot, held] = [...s.map][0];
+    assert.notEqual(slot, 'k', 'the slot is still a hash');
+    assert.equal(held.v, 0);
+    assert.equal((await tm.get('k')).access_token, ts.access_token, 'the default path works with no provider');
+  });
+
+  it('encrypts an application store with a static key, and reads entries of an older key after rotation', async () => {
+    const s = appStore();
+    const k1 = new StaticCacheKeyProvider({ keys: { k1: rawBytes(32, 1) }, currentKid: 'k1', indexKey: rawBytes(32, 9) });
+    const old = new TokenManager(fakeClient(), { store: s, cacheKeyProvider: k1, autoRefresh: false });
+    const first = await old.set('a', grant());
+    assert.equal(warnings.length, 0);
+    assert.doesNotMatch(JSON.stringify([...s.map]), SECRETS);
+
+    const k2 = new StaticCacheKeyProvider({ keys: { k1: rawBytes(32, 1), k2: rawBytes(32, 2) }, currentKid: 'k2', indexKey: rawBytes(32, 9) });
+    const rotated = new TokenManager(fakeClient(), { store: s, cacheKeyProvider: k2, autoRefresh: false });
+    assert.equal((await rotated.get('a')).access_token, first.access_token, 'k1 entries still readable');
+    await rotated.set('b', grant());
+    const kids = [...s.map.values()].map((e) => e.kid).sort();
+    assert.deepEqual(kids, ['k1', 'k2']);
+
+    const retired = new StaticCacheKeyProvider({ keys: { k2: rawBytes(32, 2) }, currentKid: 'k2', indexKey: rawBytes(32, 9) });
+    const later = new TokenManager(fakeClient(), { store: s, cacheKeyProvider: retired, autoRefresh: false });
+    assert.equal(await later.get('a'), undefined, 'an entry whose key is gone is no session');
+    assert.equal(s.map.size, 1, 'and is deleted');
+  });
+
+  it('accepts a provider of the application\'s own (a key service callback)', async () => {
+    let unwraps = 0;
+    const aes = await crypto.subtle.importKey('raw', rawBytes(32, 5), 'AES-GCM', false, ['encrypt', 'decrypt']);
+    const hmac = await crypto.subtle.importKey('raw', rawBytes(32, 6), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const kms = {
+      current: async () => { unwraps++; return { kid: 'kms-1', key: aes }; },
+      byId: async (kid) => (kid === 'kms-1' ? aes : undefined),
+      indexKey: () => hmac,
+    };
+    const s = appStore();
+    const tm = new TokenManager(fakeClient(), { store: s, cacheKeyProvider: kms, autoRefresh: false });
+    const ts = await tm.set('k', grant());
+    assert.equal(unwraps, 1);
+    assert.equal([...s.map.values()][0].kid, 'kms-1');
+    assert.equal((await tm.get('k')).access_token, ts.access_token);
+  });
+
+  it('refuses a static key that is not 32 bytes', async () => {
+    const p = new StaticCacheKeyProvider({ keys: { a: rawBytes(16, 1) }, currentKid: 'a', indexKey: rawBytes(32, 1) });
+    await assert.rejects(p.current(), /32 bytes/);
+    assert.throws(() => new StaticCacheKeyProvider({ keys: {}, currentKid: 'a', indexKey: rawBytes(32, 1) }), /currentKid/);
+  });
+
+  it('falls back silently to a key in memory when IndexedDB is missing, blocked or broken', async () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    try {
+      for (const broken of [
+        { open() { throw new Error('SecurityError'); } },
+        { open() { const r = {}; queueMicrotask(() => { r.error = new Error('denied'); r.onerror?.(); }); return r; } },
+        { open() { const r = {}; queueMicrotask(() => r.onblocked?.()); return r; } },
+      ]) {
+        Object.defineProperty(globalThis, 'indexedDB', { value: broken, configurable: true, writable: true });
+        const p = new IndexedDBCacheKeyProvider({ database: `t-${Math.random()}` });
+        assert.equal(await p.inMemory(), true);
+        const s = new MemoryTokenStore();
+        const cache = new CacheStore(s, { cacheKeyProvider: p });
+        await cache.set('k', { ok: 1 });
+        assert.deepEqual(await cache.get('k'), { ok: 1 });
+      }
+      assert.equal(warnings.length, 0, 'silently');
+    } finally {
+      if (saved) Object.defineProperty(globalThis, 'indexedDB', saved);
+      else delete globalThis.indexedDB;
+    }
+  });
+
+  it('keeps the key in IndexedDB as a non-extractable CryptoKey, and two tabs agree on one', async () => {
+    // A minimal IndexedDB: one database of one object store, structured-clone semantics not needed here.
+    const data = new Map();
+    const fakeIDB = {
+      open() {
+        const req = {};
+        queueMicrotask(() => {
+          const db = {
+            close() {},
+            transaction() {
+              const tx = {};
+              tx.objectStore = () => ({
+                get(k) {
+                  const r = {};
+                  queueMicrotask(() => { r.result = data.get(k); r.onsuccess?.(); queueMicrotask(() => tx.oncomplete?.()); });
+                  return r;
+                },
+                put(v, k) { if (!data.has(k)) data.set(k, v); },
+              });
+              return tx;
+            },
+          };
+          req.result = db;
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+    const saved = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    Object.defineProperty(globalThis, 'indexedDB', { value: fakeIDB, configurable: true, writable: true });
+    try {
+      const one = new IndexedDBCacheKeyProvider({ database: 'x' });
+      const two = new IndexedDBCacheKeyProvider({ database: 'x' });
+      const [a, b] = await Promise.all([one.current(), two.current()]);
+      assert.equal(await one.inMemory(), false);
+      assert.equal(a.kid, (await two.current()).kid);
+      assert.equal(a.key.extractable, false);
+      assert.equal((await one.indexKey()).extractable, false);
+      await assert.rejects(crypto.subtle.exportKey('raw', a.key));
+      assert.ok(b.key);
+    } finally {
+      if (saved) Object.defineProperty(globalThis, 'indexedDB', saved);
+      else delete globalThis.indexedDB;
+    }
+  });
+});
+
+describe('lifetimes checked at read', () => {
+  const clock = () => {
+    const c = { t: 1_000_000_000_000 };
+    c.now = () => c.t;
+    return c;
+  };
+
+  it('drops an entry idle for idleTimeout, and reports it as expired', async () => {
+    const c = clock();
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing, { now: c.now, idleTimeout: 10 * 60_000 });
+    const tm = new TokenManager(fakeClient(), { store: cache, autoRefresh: false });
+    await tm.set('k', grant());
+    const expired = [];
+    tm.on('expired', (k) => expired.push(k));
+    c.t += 9 * 60_000;
+    assert.ok(await tm.get('k'), 'used within the timeout');
+    c.t += 9 * 60_000;
+    assert.ok(await tm.get('k'), 'the read moved lastUsedAt');
+    c.t += 10 * 60_000;
+    assert.equal(await tm.get('k'), undefined);
+    assert.deepEqual(expired, ['k']);
+    assert.equal(backing.keys().length, 0, 'deleted');
+    await assert.rejects(tm.getTokenSet('k'), (e) => e.code === 'no_tokens');
+  });
+
+  it('drops an entry absoluteLifetime after sign-in however often it is used, and a rotation keeps createdAt', async () => {
+    const c = clock();
+    const cache = new CacheStore(new MemoryTokenStore(), { now: c.now, absoluteLifetime: 60 * 60_000 });
+    const tm = new TokenManager(fakeClient(), { store: cache, autoRefresh: false });
+    await tm.set('k', grant());
+    for (let i = 0; i < 5; i++) {
+      c.t += 11 * 60_000;
+      await tm.rotate('k');
+    }
+    c.t += 6 * 60_000;
+    assert.equal(await tm.get('k'), undefined);
+  });
+
+  it('turns either lifetime off with 0', async () => {
+    const c = clock();
+    const cache = new CacheStore(new MemoryTokenStore(), { now: c.now, idleTimeout: 0, absoluteLifetime: 0 });
+    await cache.set('k', { a: 1 });
+    c.t += 400 * 86_400_000;
+    assert.deepEqual(await cache.get('k'), { a: 1 });
+    assert.throws(() => new CacheStore(new MemoryTokenStore(), { idleTimeout: -1 }), /idleTimeout/);
+  });
+
+  it('defaults to 24 hours idle and 30 days absolute', async () => {
+    const c = clock();
+    const cache = new CacheStore(new MemoryTokenStore(), { now: c.now });
+    await cache.set('k', { a: 1 });
+    c.t += 23 * 3_600_000;
+    assert.ok(await cache.get('k'));
+    c.t += 24 * 3_600_000 + 1;
+    assert.equal(await cache.get('k'), undefined);
+    await cache.set('j', { a: 1 });
+    for (let d = 0; d < 29; d++) {
+      c.t += 86_400_000 - 1000;
+      assert.ok(await cache.get('j'), `day ${d}`);
+    }
+    c.t += 2 * 86_400_000;
+    assert.equal(await cache.get('j'), undefined);
+  });
+
+  it('writes lastUsedAt back at most once a minute', async () => {
+    const c = clock();
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing, { now: c.now });
+    await cache.set('k', { a: 1 });
+    const slot = await cache.slot('k');
+    const v0 = backing.get(slot).version;
+    for (let i = 0; i < 30; i++) {
+      c.t += 1000;
+      await cache.get('k');
+    }
+    assert.equal(backing.get(slot).version, v0, 'no write within the minute');
+    c.t += 31_000;
+    await cache.get('k');
+    assert.equal(backing.get(slot).version, v0 + 1);
+  });
+});
+
+describe('rotation written back safely', () => {
+  it('is single-flight: many callers at once, one rotation per round, across two managers over one store', async () => {
+    const backing = new MemoryTokenStore();
+    const client = fakeClient();
+    const a = new TokenManager(client, { store: backing, autoRefresh: false });
+    const b = new TokenManager(client, { store: backing, autoRefresh: false });
+    await a.set('k', grant());
+    for (let round = 1; round <= 20; round++) {
+      const results = await barrier(16, (i) => (i % 2 ? a : b).getTokenSet('k', { forceRefresh: true }));
+      assert.ok(results.every((r) => r.status === 'fulfilled'), 'every caller got a token');
+      const tokens = new Set(results.map((r) => /** @type {any} */ (r).value.access_token));
+      assert.equal(tokens.size, 1, 'one token for the round');
+      assert.equal(client.rotations, round, 'one rotation for the round');
+    }
+  });
+
+  it('never writes a rotation back over a grant signed out while it ran, and revokes the new token', async () => {
+    for (let round = 0; round < 10; round++) {
+      const backing = new MemoryTokenStore();
+      let release;
+      const client = fakeClient();
+      client.gate = new Promise((r) => { release = r; });
+      const tm = new TokenManager(client, { store: backing, autoRefresh: false });
+      const other = new CacheStore(backing, { namespace: 'gnap-caep-client:tokens' });
+      await tm.set('k', grant());
+      const rotation = tm.rotate('k');
+      while (client.rotations === 0) await new Promise((r) => setTimeout(r, 1));
+      // Another tab, not holding this lock (another origin's lock manager, or a store of the app's own).
+      await other.delete('k');
+      release();
+      await assert.rejects(rotation, (e) => e.code === 'no_tokens');
+      assert.equal(backing.keys().length, 0, 'not resurrected');
+      assert.equal(client.revoked.length, 1, 'the new token revoked');
+    }
+  });
+
+  it('a sign-out racing many refreshes always ends signed out', async () => {
+    for (let round = 0; round < 10; round++) {
+      const backing = new MemoryTokenStore();
+      const tm = new TokenManager(fakeClient(), { store: backing, autoRefresh: false });
+      await tm.set('k', grant());
+      await barrier(8, (i) => (i === 4 ? tm.delete('k') : tm.getTokenSet('k', { forceRefresh: true })));
+      assert.equal(await tm.get('k'), undefined, `round ${round}`);
+      assert.equal(backing.keys().length, 0);
+    }
+  });
+
+  it('uses the grant another process rotated first when the AS refuses the token it sent', async () => {
+    const backing = new MemoryTokenStore();
+    const other = new CacheStore(backing, { namespace: 'gnap-caep-client:tokens' });
+    const theirs = grant();
+    const client = fakeClient({
+      rotateHook: async () => {
+        await other.set('k', theirs.serialize());
+        throw new GNAPError({ error: 'invalid_rotation', status: 401 });
+      },
+    });
+    const tm = new TokenManager(client, { store: backing, autoRefresh: false });
+    await tm.set('k', grant());
+    const got = await tm.rotate('k');
+    assert.equal(got.access_token, theirs.access_token);
+    assert.equal((await tm.get('k')).access_token, theirs.access_token, 'kept, not dropped');
+  });
+
+  it('drops the grant when the AS refuses the token and nobody rotated it', async () => {
+    const client = fakeClient({ rotateHook: async () => { throw new GNAPError({ error: 'invalid_rotation', status: 401 }); } });
+    const tm = new TokenManager(client, { store: new MemoryTokenStore(), autoRefresh: false });
+    await tm.set('k', grant());
+    await assert.rejects(tm.rotate('k'), (e) => e.error === 'invalid_rotation');
+    assert.equal(await tm.get('k'), undefined);
+  });
+
+  it('works over an application store without compareAndSet (get, check, set)', async () => {
+    const warn = console.warn;
+    console.warn = () => {};
+    try {
+      const client = fakeClient();
+      const tm = new TokenManager(client, { store: appStore(), autoRefresh: false });
+      await tm.set('k', grant());
+      const results = await barrier(8, () => tm.getTokenSet('k', { forceRefresh: true }));
+      assert.ok(results.every((r) => r.status === 'fulfilled'));
+      assert.equal(client.rotations, 1);
+    } finally {
+      console.warn = warn;
+    }
+  });
+});
+
+describe('redaction', () => {
+  it('leaves every token out of a GrantSet\'s toString, toJSON and util.inspect, and keeps them in serialize()', () => {
+    const ts = grant();
+    for (const shown of [String(ts), `${ts}`, JSON.stringify(ts), inspect(ts, { depth: 10 }), inspect({ nested: ts }, { depth: 10 })]) {
+      assert.doesNotMatch(shown, SECRETS, shown);
+    }
+    assert.equal(JSON.parse(JSON.stringify(ts)).manage.uri, ts.manage.uri, 'the URIs stay');
+    const full = ts.serialize();
+    assert.equal(full.access_token, ts.access_token);
+    assert.equal(GrantSet.from(full).manage.access_token.value, ts.manage.access_token.value);
+  });
+
+  it('prints no key from a provider, a store or a cache', async () => {
+    const providers = [new RandomCacheKeyProvider(), IndexedDBCacheKeyProvider.shared(),
+      new StaticCacheKeyProvider({ keys: { a: rawBytes(32, 7) }, currentKid: 'a', indexKey: rawBytes(32, 8) })];
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing);
+    await cache.set('k', grant().serialize());
+    for (const o of [...providers, backing, cache]) {
+      for (const shown of [String(o), JSON.stringify(o), inspect(o, { depth: 10, showHidden: false })]) {
+        assert.doesNotMatch(shown, /SECRET|CryptoKey|BwcH|"k"/, shown);
+      }
+    }
+  });
+
+  it('keeps a response body out of an error\'s JSON and util.inspect', () => {
+    const err = new GNAPError({ error: 'invalid_request', status: 400, response: { access_token: { value: SECRET_AT } } });
+    assert.doesNotMatch(JSON.stringify(err), SECRETS);
+    assert.doesNotMatch(inspect(err), SECRETS);
+    assert.equal(/** @type {any} */ (err.response).access_token.value, SECRET_AT, 'still readable');
+    assert.ok(new GNAPClientError('x') instanceof Error);
+  });
+});
+
+describe('revocation on Shared Signals', () => {
+  let as;
+  beforeEach(async () => {
+    clearDiscoveryCache();
+    as = await createStubAS();
+  });
+  const managers = [];
+  afterEach(() => { for (const m of managers.splice(0)) m.close(); });
+
+  const newClient = () => GNAPClient.discover({
+    grantEndpoint: as.grantEndpoint, finishUri: 'https://app.test/callback', access: ['ssf.read'], fetch: as.fetch,
+    transactionStore: new TransactionStore({ storage: null }),
+  });
+  const tab = async (shared) => {
+    const m = new AccountManager(await newClient(), { store: shared, tabStore: new MemoryTokenStore(), broadcast: false });
+    managers.push(m);
+    return m.init();
+  };
+  const add = async (accounts, sub) => {
+    const { url } = await accounts.addAccount();
+    return (await accounts.handleCallback(as.approve(url, sub))).account;
+  };
+  /** A receiver stand-in: what attachReceiver needs (onEvent, off) and a way to deliver an event. */
+  const fakeReceiver = () => {
+    const handlers = new Map();
+    return {
+      handlers,
+      onEvent(type, fn) { if (!handlers.has(type)) handlers.set(type, new Set()); handlers.get(type).add(fn); return this; },
+      off(type, fn) { handlers.get(type)?.delete(fn); return this; },
+      async deliver(type, subject, extra = {}) {
+        for (const fn of handlers.get(type) ?? []) await fn({ type, name: type.slice(type.lastIndexOf('/') + 1), subject, jti: 'j', ...extra });
+      },
+    };
+  };
+  const statuses = async (accounts) => {
+    await accounts.init();
+    return Object.fromEntries(accounts.list().map((a) => [a.sub, a.status]));
+  };
+
+  it('changes nothing unless a receiver is attached', async () => {
+    const shared = new MemoryTokenStore();
+    const tab1 = await tab(shared);
+    await add(tab1, 'alice');
+    const r = fakeReceiver();
+    await r.deliver(CAEP.SESSION_REVOKED, Subject.issSub(as.issuer, 'alice'));
+    assert.deepEqual(await statuses(tab1), { alice: 'signed-in' });
+    assert.equal(r.handlers.size, 0);
+  });
+
+  for (const type of REVOKING_EVENTS) {
+    it(`${type.slice(type.lastIndexOf('/') + 1)} about a person removes exactly that person's grant, seen from another tab`, async () => {
+      const shared = new MemoryTokenStore();
+      const tab1 = await tab(shared);
+      const tab2 = await tab(shared);
+      const alice = await add(tab1, 'alice');
+      const bob = await add(tab1, 'bob');
+      const r = fakeReceiver();
+      tab2.attachReceiver(r);
+      const before = shared.keys().length;
+      await r.deliver(type, Subject.issSub(alice.iss, 'alice'));
+      assert.deepEqual(await statuses(tab1), { alice: 'ended', bob: 'signed-in' });
+      assert.equal(shared.keys().length, before - 1, 'only alice\'s grant entry is gone');
+      await tab1.activate(bob.key);
+      assert.equal((await tab1.getTokenSet()).claims.sub, 'bob');
+    });
+  }
+
+  it('a session-revoked naming one grant ends only the account holding it', async () => {
+    const shared = new MemoryTokenStore();
+    const tab1 = await tab(shared);
+    const alice = await add(tab1, 'alice');
+    await add(tab1, 'bob');
+    const r = fakeReceiver();
+    const detach = tab1.attachReceiver(r);
+    await r.deliver(CAEP.SESSION_REVOKED, Subject.complex({ user: Subject.issSub(alice.iss, 'alice'), session: Subject.opaque('gnap-grant:not-this-one') }));
+    assert.deepEqual(await statuses(tab1), { alice: 'signed-in', bob: 'signed-in' }, 'a grant this page does not hold');
+    await r.deliver(CAEP.SESSION_REVOKED, Subject.complex({ user: Subject.issSub(alice.iss, 'alice'), session: Subject.opaque(`gnap-grant:${alice.grantId}`) }));
+    assert.deepEqual(await statuses(tab1), { alice: 'ended', bob: 'signed-in' });
+    detach();
+    assert.ok([...r.handlers.values()].every((s) => s.size === 0), 'detached');
+  });
+
+  it('a session-revoked about the sign-on session ends the person\'s accounts; one about somebody else nobody', async () => {
+    const shared = new MemoryTokenStore();
+    const tab1 = await tab(shared);
+    const alice = await add(tab1, 'alice');
+    await add(tab1, 'bob');
+    const r = fakeReceiver();
+    tab1.attachReceiver(r);
+    await r.deliver(RISC.ACCOUNT_DISABLED, Subject.issSub(alice.iss, 'carol'));
+    assert.deepEqual(await statuses(tab1), { alice: 'signed-in', bob: 'signed-in' });
+    await r.deliver(CAEP.SESSION_REVOKED, Subject.complex({ user: Subject.issSub(alice.iss, 'bob'), session: Subject.opaque('sso-123') }));
+    assert.deepEqual(await statuses(tab1), { alice: 'signed-in', bob: 'ended' });
+  });
+
+  it('an event racing a rotation leaves the account ended and its grant gone', async () => {
+    for (let round = 0; round < 5; round++) {
+      const shared = new MemoryTokenStore();
+      const tab1 = await tab(shared);
+      const tab2 = await tab(shared);
+      const alice = await add(tab1, 'alice');
+      const r = fakeReceiver();
+      tab2.attachReceiver(r);
+      await barrier(4, (i) => (i === 2 ? r.deliver(CAEP.CREDENTIAL_CHANGE, Subject.issSub(alice.iss, 'alice')) : tab1.rotate()));
+      assert.deepEqual(await statuses(tab1), { alice: 'ended' }, `round ${round}`);
+      await assert.rejects(tab1.getTokenSet(), (e) => e.code === 'no_tokens');
+      const live = await new TokenManager(await newClient(), { store: tab1Cache(shared), autoRefresh: false }).get(alice.key);
+      assert.equal(live, undefined);
+    }
+  });
+
+  /** The cache AccountManager keeps grants in, read from outside it. */
+  const tab1Cache = (shared) => new CacheStore(shared, { namespace: 'gnap-caep-client:accounts' });
+});

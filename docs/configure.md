@@ -150,7 +150,9 @@ const grant = await tokens.getTokenSet('user');        // rotated first when due
 
 | Option | Default | Effect |
 |---|---|---|
-| `store` | `MemoryTokenStore` | Where grants are kept. |
+| `store` | `MemoryTokenStore` | Where grants are kept: encrypted, at hashed slots ([the token cache](token-cache.md)). |
+| `cacheKeyProvider` | the store's own key; none for a store of your own | The keys a store of your own is encrypted with. |
+| `idleTimeout`, `absoluteLifetime` | 24 hours, 30 days | Milliseconds; checked at read, `0` turns one off. |
 | `refreshSkewSec` | `60` | Rotate this early, capped at half the token's lifetime. |
 | `autoRefresh` | `true` | Rotate in the background before expiry. |
 | `minRefreshDelayMs`, `retryDelayMs` | `1000`, `5000` | Scheduling. |
@@ -175,6 +177,9 @@ const accounts = await new AccountManager(client, {
 | `rememberSignedOutDays` | `30` | How long a signed-out account stays listed. |
 | `refreshSkewSec` | `60` | As for `TokenManager`. |
 | `broadcast` | `true` | Tell this origin's other tabs about changes. |
+| `cacheKeyProvider`, `idleTimeout`, `absoluteLifetime` | as for `TokenManager` | See [the token cache](token-cache.md). |
+
+`accounts.attachReceiver(receiver)` ends the accounts a CAEP or RISC revocation event names; nothing is attached unless you call it ([the token cache](token-cache.md#revocation-on-shared-signals)).
 
 Which store to choose:
 
@@ -183,6 +188,8 @@ Which store to choose:
 | `MemoryTokenStore` | nothing | no | Smallest exposure; sign in after every reload. |
 | `WebStorageTokenStore` (sessionStorage) | reloads, the trip to the AS | no | One sign-in per tab. |
 | `IndexedDBTokenStore` | closing the browser | yes | Any tab can switch to any cached account. Pair it with `IndexedDBKeyStore`. |
+
+Every one of them holds its entries encrypted with a non-extractable AES-GCM key (in IndexedDB for the persistent ones, falling back to memory), at slots named by an HMAC: [the token cache](token-cache.md).
 
 ## Turning CAEP and RISC off: `signals`
 

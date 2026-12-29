@@ -14,7 +14,7 @@ Signature algorithms: the "Signature algorithms" section of `docs/algorithms.md`
 
 | Path | What it is |
 |---|---|
-| `packages/gnap-caep-client` | The library published to npm as `gnap-caep-client`. Source is `src/*.js` (`gnap-client.js`, `jws.js` (verifies every algorithm in `algs.js`: jose for RS/PS/ES/Ed25519, noble for the rest), `keys.js`, `httpsig.js`, `grant-set.js`, `accounts.js`, `caep/`). Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations that are not committed. |
+| `packages/gnap-caep-client` | The library published to npm as `gnap-caep-client`. Source is `src/*.js` (`gnap-client.js`, `jws.js` (verifies every algorithm in `algs.js`: jose for RS/PS/ES/Ed25519, noble for the rest), `keys.js`, `httpsig.js`, `grant-set.js`, `accounts.js`, `cache.js`, `caep/`). `cache.js` is the token cache's protection at rest: every entry `TokenManager` and `AccountManager` store goes through `CacheStore` (AES-GCM envelopes, HMAC-named slots, lifetimes, compare-and-set); `docs/token-cache.md` is its page. Tests are `test/`. The package is published from the source. `npm run build:types` writes declarations that are not committed. |
 | `demo` | The static demo. `demo/server.js` serves `demo/public/` (`app.js`, `gnap.json`). |
 | `scripts` | `configure-iya-sts.mjs` registers the finish URI on iya-sts. `version.mjs` stamps the published version. |
 | `docs` | The GitHub Pages site. |

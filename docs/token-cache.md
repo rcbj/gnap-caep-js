@@ -1,0 +1,120 @@
+---
+title: The token cache
+---
+
+# The token cache
+
+`TokenManager` and `AccountManager` keep each signed-in person's grant (the access token, the management and continuation tokens, the subject's claims) in a token store. This page describes how those entries are protected, every option, and every default. Nothing here needs anything outside the browser: no key service, no server-side store, no Shared Signals transmitter. A fresh install with only `GNAPClient`'s own configuration works as before.
+
+* TOC
+{:toc}
+
+## Defaults
+
+| Feature | Default | Option |
+|---|---|---|
+| Encrypted entries, library stores | **On.** `MemoryTokenStore`: a non-extractable AES-256-GCM key generated for that store, in memory. `IndexedDBTokenStore`, `WebStorageTokenStore`: a non-extractable key kept in IndexedDB, or in memory where IndexedDB is missing or fails | `cacheKeyProvider` replaces it |
+| Encrypted entries, a store of the application's own | **Off**: kept unencrypted as before, with one console warning naming `cacheKeyProvider` | `cacheKeyProvider` |
+| Hashed slot names | **On** | — |
+| Idle timeout | **24 hours** | `idleTimeout` (milliseconds, `0` = off) |
+| Absolute lifetime | **30 days** after sign-in | `absoluteLifetime` (milliseconds, `0` = off) |
+| Single-flight rotation, compare-and-set write-back | **On** | — |
+| Revocation on Shared Signals | **Off** until the application calls `accounts.attachReceiver(receiver)` | `attachReceiver()` |
+| Redaction of tokens and keys | **On** | — |
+| Key-bound tokens | **On**, as before: GNAP access tokens are bound to the client key, and `requireBoundTokens` (default `true`) refuses a bearer token | `requireBoundTokens` (unchanged) |
+
+What is cached does not change: the grant, its tokens and the subject's claims stay, because applications need them.
+
+## Encrypted entries
+
+Every entry is an envelope:
+
+```json
+{ "v": 1, "kid": "…", "nonce": "…", "ct": "…", "version": 1767052800000000 }
+```
+
+`ct` is the AES-256-GCM ciphertext and tag (WebCrypto `AES-GCM`) of the entry: the value, its `version`, `createdAt` and `lastUsedAt`. `nonce` is 12 random bytes, fresh for every write. The additional authenticated data is the length-prefixed (4-byte big-endian length, then the UTF-8 bytes) concatenation of `iya-token-cache/v1`, the cache's namespace, the slot name and `kid`, so an envelope copied to another slot, another cache or another key id does not decrypt. `version` is repeated outside the ciphertext for compare-and-set and must match the sealed one.
+
+An entry that does not decrypt or authenticate (altered, written with a key that is gone, or written in clear before this version) is deleted and read as no entry: the person signs in again. The application never sees an error for it.
+
+### Keys
+
+The keys are WebCrypto `CryptoKey`s and are **non-extractable**: script in the page can ask them to encrypt and decrypt while the page is open, but cannot read them out, so a copy of the stored entries is useless elsewhere.
+
+- **`MemoryTokenStore`** generates its key (`RandomCacheKeyProvider`) when first used. Every `TokenManager` and `AccountManager` over the same store instance shares it. It is gone with the page, which for a memory store is the point.
+- **`IndexedDBTokenStore` and `WebStorageTokenStore`** use `IndexedDBCacheKeyProvider.shared()`: one key generated once and stored in the IndexedDB database `gnap-caep-client-cache-key` as a `CryptoKey` (structured clone, never exported). Every tab of the origin reads the same key; two tabs starting at once agree on one in a single readwrite transaction. **Where IndexedDB is missing, blocked (some private-browsing modes) or fails in any way, the provider falls back silently to a key in memory**: the cache still works, and a reload then means signing in again.
+- **A store of the application's own** (one shared with a service worker, say) is encrypted only when `cacheKeyProvider` is given. Without it, its entries are kept unencrypted, as before, and the library prints one warning naming `cacheKeyProvider`.
+
+### `cacheKeyProvider`
+
+```js
+import { AccountManager, StaticCacheKeyProvider } from 'gnap-caep-client';
+
+const accounts = new AccountManager(client, {
+  store: myStore,
+  cacheKeyProvider: new StaticCacheKeyProvider({
+    keys: { '2026-12': aesKey },          // CryptoKey (AES-GCM) or 32 raw bytes, imported non-extractable
+    currentKid: '2026-12',
+    indexKey: hmacKey,                    // CryptoKey (HMAC SHA-256) or at least 32 raw bytes
+  }),
+});
+```
+
+A provider is any object with three methods, each of which may return a promise:
+
+| Method | Returns |
+|---|---|
+| `current()` | `{ kid, key }`: the AES-GCM key new entries are written with |
+| `byId(kid)` | the key an entry written under `kid` is read with, or `undefined` |
+| `indexKey()` | the HMAC-SHA-256 key slot names are made with; keep it for as long as the entries should be found |
+
+So a key service is a callback, not a dependency: `current()` and `byId()` can ask it to unwrap a data key. **Rotation:** add the new key under a new `kid` and make it `currentKid`. New entries are written with it, older ones are still read with theirs, and the old key can go once its entries have expired (`absoluteLifetime`).
+
+`TokenManager` takes the same `cacheKeyProvider`, `idleTimeout` and `absoluteLifetime` options, and also accepts a `CacheStore` as its `store`.
+
+## Hashed slot names
+
+A store is never keyed by the raw account key or the account list's name. The slot is `base64url(HMAC-SHA-256(indexKey, namespace + "\n" + id))`, or `base64url(SHA-256(…))` for an application store with no provider. The namespace is `gnap-caep-client:<storeKey>` for `AccountManager` (default `gnap-caep-client:accounts`) and `gnap-caep-client:tokens` for a `TokenManager` of its own.
+
+**Upgrading changes every slot name**, so grants cached by an earlier version are not found: each person signs in once again.
+
+## Lifetimes, checked at read
+
+Each entry carries `createdAt` (the sign-in) and `lastUsedAt`. A read finds it expired when `idleTimeout` milliseconds have passed since `lastUsedAt` (default 24 hours) or `absoluteLifetime` since `createdAt` (default 30 days); `0` turns either off. An expired entry is deleted and reported as no session: `TokenManager` emits `expired`, and `AccountManager` ends the account (status `ended`; `reauthenticate()` signs the person in again). A rotation keeps `createdAt`; a new sign-in starts it again.
+
+There are no timers for this. `lastUsedAt` is written back at most once a minute, by compare-and-set, so reads stay cheap. A dormant account (one no tab has active) is not read, so it reaches its idle timeout after a day unused.
+
+## Rotation
+
+- **Single flight.** Concurrent rotations of one grant in a page share one request; across the origin's tabs a Web Lock makes the others wait and reuse the token the first obtained.
+- **Compare-and-set.** The new grant is written back only over the entry the rotation started from (`compareAndSet(slot, expectedVersion, value)`). A grant deleted meanwhile (signed out, or ended by a security event, in any tab) stays deleted, and the new token is revoked at the AS rather than left valid.
+- **Recovery.** When the AS refuses the management token just sent (`invalid_rotation`), the store is read once more: if another tab or process has already rotated the grant, its token is used; otherwise the grant is dropped.
+
+The library's stores implement `compareAndSet` (`MemoryTokenStore` and `WebStorageTokenStore` synchronously, `IndexedDBTokenStore` in one readwrite transaction). A store of the application's own may add it, `compareAndSet(key, expectedVersion, value) → boolean`, replacing the value only if the held value's `version` is `expectedVersion`. Without it the library reads, checks and writes, which is not atomic between processes that do not share the Web Lock.
+
+## Revocation on Shared Signals
+
+```js
+const receiver = new SSFReceiver({ /* … */ });
+const detach = accounts.attachReceiver(receiver);
+```
+
+`attachReceiver()` registers handlers that end, through the shared cache (so every tab sees it), the accounts these events name (`REVOKING_EVENTS`):
+
+| Event | Ends |
+|---|---|
+| CAEP `session-revoked` | the account holding the grant or token named (`gnap-grant:<id>`, `gnap-token:<jti>` in a complex subject's `session`); for a subject naming only the person, each of that person's accounts; for the AS's own sign-on session, the accounts of the `user` named |
+| CAEP `credential-change`, `token-claims-change` | the person's accounts (the next use signs in again) |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` | the person's accounts |
+
+An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` does the same for a SET received another way. Nothing is attached unless the application calls it.
+
+## Redaction
+
+`GrantSet#toJSON()`, `toString()` and `util.inspect` leave out the access token, the management and continuation tokens and the subject's assertions, so logging a grant leaks none. `GrantSet#serialize()` is the full form a store keeps, and `GrantSet.from()` reads it back. The key providers, the stores and `CacheStore` print only their class name. An error's `response` (the AS's response body) is still readable as `err.response` but left out of `JSON.stringify(err)` and `util.inspect(err)`. The library's own console lines name no token.
+
+**Changed:** `JSON.stringify(grantSet)` no longer carries the tokens. Code that kept a grant that way should use `grantSet.serialize()`.
+
+## What JavaScript cannot do
+
+JavaScript gives no way to wipe a string or to stop the engine from copying one, so the library cannot erase tokens from memory after use, and a heap snapshot of the page can show them. The cache keys are non-extractable `CryptoKey`s, whose bytes script never sees. Keep the page's attack surface small: a strict Content Security Policy with no inline script, and no third-party script in the page that holds the tokens.

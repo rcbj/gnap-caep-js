@@ -1,8 +1,10 @@
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 
 /**
  * What a GNAP grant gave this client: one access token, how to manage it, how to continue the grant, and
- * who the resource owner is. Serializable with `toJSON()` / `GrantSet.from()`.
+ * who the resource owner is. Stored with `serialize()` / `GrantSet.from()`. `toJSON()`, `toString()` and
+ * `util.inspect` leave out every token (and the subject's assertions), so logging a GrantSet leaks none.
  *
  * The access token is bound to the client key (it is presented as `Authorization: GNAP <value>` with an
  * HTTP message signature) unless `bearer` is true.
@@ -108,13 +110,42 @@ export class GrantSet {
     return out;
   }
 
-  /** @returns {Record<string, any>} */
-  toJSON() {
+  /**
+   * Every field, tokens included: what a token store keeps. Never log it.
+   * @returns {Record<string, any>}
+   */
+  serialize() {
     return { ...this };
   }
 
   /**
-   * @param {GrantSet|Record<string, any>} value  A GrantSet, or one as stored (`toJSON()`).
+   * The grant without its secrets: no access token, no management or continuation token, and no
+   * subject assertions (an ID Token is a bearer credential at some relying parties). For logs and
+   * debugging; use `serialize()` to keep a grant.
+   * @returns {Record<string, any>}
+   */
+  toJSON() {
+    const { access_token: _a, manage, continue: cont, subject, ...rest } = this;
+    const out = /** @type {Record<string, any>} */ ({ ...rest });
+    if (manage) out.manage = { uri: manage.uri };
+    if (cont) out.continue = { uri: cont.uri, ...(cont.wait !== undefined ? { wait: cont.wait } : {}) };
+    if (subject) {
+      const { assertions: _s, ...keep } = subject;
+      out.subject = keep;
+    }
+    return out;
+  }
+
+  toString() {
+    return `[GrantSet${this.grant_id ? ` ${this.grant_id}` : ''}]`;
+  }
+
+  [INSPECT]() {
+    return { GrantSet: this.toJSON() };
+  }
+
+  /**
+   * @param {GrantSet|Record<string, any>} value  A GrantSet, or one as stored (`serialize()`).
    * @returns {GrantSet}
    */
   static from(value) {

@@ -56,6 +56,11 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 | **TLS** | The grant endpoint, the finish URI, the interaction URI, the JWKS and every SSF URL must use `https`; loopback `http` is allowed for development. |
 | **Rotation** | Concurrent rotations are merged into one request, and across tabs a Web Lock ensures a management token is never presented twice. A deletion waits for a rotation in flight. |
 | **Token storage** | A `GrantSet`'s `claims` come only from the client's own validation; the response cannot set its prototype, methods, `claims` or expiry. |
+| **Encrypted cache** | Every cached entry is an AES-256-GCM envelope (WebCrypto, fresh nonce, bound to its slot), at a slot named by an HMAC of the account key. The library's stores use a non-extractable key: in IndexedDB where it works, in memory otherwise. A store of your own is encrypted with `cacheKeyProvider`. An entry that does not authenticate is deleted and read as signed out. See [the token cache](../../docs/token-cache.md). |
+| **Lifetimes** | `idleTimeout` (24 h) and `absoluteLifetime` (30 days), checked at every read. |
+| **Rotation written back safely** | Compare-and-set over the entry the rotation started from: a grant signed out or revoked meanwhile is never written back, and the new token is revoked. |
+| **Revocation on Shared Signals** | `accounts.attachReceiver(receiver)` ends the accounts a CAEP `session-revoked`, `credential-change`, `token-claims-change` or RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise`, `identifier-changed` names. |
+| **Redaction** | `toJSON()`, `toString()` and `util.inspect` of a `GrantSet` carry no token (`serialize()` is the stored form); key providers and stores print only their name. |
 
 **Not included:**
 
@@ -115,7 +120,7 @@ A trusted client the AS issues tokens to with nobody asked gets `{ grantSet }` f
 
 A continuation answered `too_fast` is retried after its `wait`, within `maxWaitSec` (default 10).
 
-`GrantSet` fields: `access_token` (the value), `token_type` (`"GNAP"`), `bearer`, `flags`, `access`, `manage`, `continue`, `grant_id`, `instance_id`, `grant_endpoint`, `key_thumbprint`, `subject` (as the AS sent it), `claims` (as the client validated it), `expires_at`, `issued_at`. Methods: `isExpired(skew)`, `expiresIn()`, `canRotate()`, `sessionIds()`, `toJSON()`, `GrantSet.from(json)`.
+`GrantSet` fields: `access_token` (the value), `token_type` (`"GNAP"`), `bearer`, `flags`, `access`, `manage`, `continue`, `grant_id`, `instance_id`, `grant_endpoint`, `key_thumbprint`, `subject` (as the AS sent it), `claims` (as the client validated it), `expires_at`, `issued_at`. Methods: `isExpired(skew)`, `expiresIn()`, `canRotate()`, `sessionIds()`, `serialize()` (every field, the stored form), `toJSON()` (without tokens), `GrantSet.from(json)`.
 
 `sessionIds()` answers `gnap-grant:<grant id>` and, for a JWT access token, `gnap-token:<jti>`: the sessions iya-sts names in a CAEP `session-revoked` when the grant or the token is revoked.
 
@@ -226,7 +231,7 @@ await caep.start({ catchUp: true });                    // discover, create or r
 
 **`AccountManager(client, opts)`**: `init`, `list`, `get`, `active`, `activeKey`, `identity`, `accountsForSubject`, `signIn`, `addAccount`, `reauthenticate`, `handleCallback`, `activate`, `getTokenSet`, `rotate`, `signOut`, `signOutAll`, `end`, `forget`, `close`.
 
-**Keys and stores:** `ClientKey`, `IndexedDBKeyStore`, `WebStorageKeyStore`, `MemoryKeyStore`, `MemoryTokenStore`, `WebStorageTokenStore`, `IndexedDBTokenStore`, `TransactionStore`. **Low level:** `signRequest`, `contentDigest`, `interactionHash`, `discoverGrantServer`, `validateGrantServerMetadata`, `discoverSSFTransmitter`. **Errors:** `GNAPClientError` (with `code`), `GNAPError` (the AS's error, `error` and `error_description`), `ValidationError`, `SETValidationError`, `SSFError`.
+**Keys and stores:** `ClientKey`, `IndexedDBKeyStore`, `WebStorageKeyStore`, `MemoryKeyStore`, `MemoryTokenStore`, `WebStorageTokenStore`, `IndexedDBTokenStore`, `TransactionStore`. **Token cache:** `CacheStore`, `RandomCacheKeyProvider`, `IndexedDBCacheKeyProvider`, `StaticCacheKeyProvider`, `REVOKING_EVENTS`. **Low level:** `signRequest`, `contentDigest`, `interactionHash`, `discoverGrantServer`, `validateGrantServerMetadata`, `discoverSSFTransmitter`. **Errors:** `GNAPClientError` (with `code`), `GNAPError` (the AS's error, `error` and `error_description`), `ValidationError`, `SETValidationError`, `SSFError`.
 
 ## Tests
 
