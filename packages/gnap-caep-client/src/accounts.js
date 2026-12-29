@@ -323,6 +323,7 @@ export class AccountManager extends Emitter {
     const key = await accountKey(claims.iss, claims.sub);
     let added = false;
     let grantWritten = false;
+    let previous;
     try {
       await this.#mutate(async () => {
         let account = this.#accounts.get(key);
@@ -338,14 +339,16 @@ export class AccountManager extends Emitter {
         });
         delete account.endedReason;
         delete account.changedAt;
+        previous = await this.#store.snapshot(key);
         await this.#tokens.set(key, grantSet, { schedule: false });
         grantWritten = true;
       });
     } catch (err) {
-      // The grant was cached but the account list naming it could not be written: no grant may stay
-      // behind without its account, so it is removed and revoked.
+      // The grant was cached but the account list naming it could not be written: the new grant is
+      // undone (and revoked), and the entry the account had before — its earlier grant, or none — is put
+      // back, so the list and the grants still agree.
       if (grantWritten) {
-        await this.#tokens.delete(key).catch(() => {});
+        await this.#store.restore(key, previous).catch(() => {});
         await this.#client.revokeGrant(grantSet).catch(() => {});
       }
       throw err;

@@ -511,6 +511,26 @@ export class CacheStore {
     return this.#cas(slot, expected.version, await this.#seal(slot, next));
   }
 
+  /**
+   * The entry held for an id exactly as stored (sealed), to put back with `restore()` if a change made
+   * after it has to be undone. Undefined when there is none. @internal
+   * @param {string} id
+   */
+  async snapshot(id) {
+    return this.#store.get(await this.slot(id));
+  }
+
+  /**
+   * Puts back what `snapshot()` returned: the entry as it was, or no entry. @internal
+   * @param {string} id
+   * @param {any} raw
+   */
+  async restore(id, raw) {
+    const slot = await this.slot(id);
+    if (raw === undefined || raw === null) await this.#store.delete(slot);
+    else await this.#store.set(slot, raw);
+  }
+
   /** @param {string} id */
   async delete(id) {
     await this.#store.delete(await this.slot(id));
