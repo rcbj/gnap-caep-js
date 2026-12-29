@@ -27,6 +27,25 @@ import { PROVIDERS } from './crypto/providers.js';
 const joseVerifyJwt = /** @type {NonNullable<import('./crypto/providers.js').JoseProvider['verifyJwt']>} */ (PROVIDERS.standard.verifyJwt);
 /** The base64url members of a public JWK, each of which must be canonical for the key to be used. */
 const KEY_MEMBERS = ['x', 'y', 'n', 'e', 'pub'];
+/**
+ * Per key source, the set of its canonical keys that jose selects from when the source's own pick cannot
+ * stand, with the content it was built from: one entry per key source, rebuilt only when that content
+ * changes (a refresh that adds, drops or replaces a key). jose's `jwks()` returns a fresh copy each call,
+ * so the content, not the object, is compared. Two verifications that race may both build it; they
+ * build the same set, and either one kept is right.
+ * @type {WeakMap<object, { content: string, select: ReturnType<typeof createLocalJWKSet> }>}
+ */
+const canonicalSets = new WeakMap();
+let canonicalSetBuildCount = 0;
+
+/**
+ * How many canonical key sets have been built since the module loaded. For the tests.
+ * @internal
+ */
+export function canonicalSetBuilds() {
+  return canonicalSetBuildCount;
+}
+
 const NONE_HEADER = base64url.encode(JSON.stringify({ alg: 'none' }));
 const utf8 = new TextEncoder();
 
@@ -139,7 +158,8 @@ function hasCanonicalMembers(jwk) {
  * own rules and picks the key as before. When every key that could be the one (those with the token's
  * `kid`, or every key when it names none) has canonical members, that pick stands. Otherwise jose's own
  * selection runs again, over only the canonical keys of the set as it is now. A key source that is not a
- * jose JWK Set is passed through as it is. Nothing is cached, so a refreshed set is always what is read.
+ * jose JWK Set is passed through as it is. The set of canonical keys is kept per key source and built again
+ * only when the source's keys change, so a refreshed set is always what is read.
  * @param {any} keySource
  */
 function canonicalKeys(keySource) {
@@ -159,7 +179,16 @@ function canonicalKeys(keySource) {
     const kid = header?.kid;
     const candidates = kid === undefined ? all : all.filter((k) => k.kid === kid);
     if (key !== undefined && candidates.every(hasCanonicalMembers)) return key;
-    return createLocalJWKSet({ keys: all.filter(hasCanonicalMembers) })(header, token);
+    const canonical = all.filter(hasCanonicalMembers);
+    // The canonical keys exactly, in order: every member jose selects or imports by is part of it.
+    const content = JSON.stringify(canonical);
+    let held = canonicalSets.get(keySource);
+    if (held?.content !== content) {
+      held = { content, select: createLocalJWKSet({ keys: canonical }) };
+      canonicalSetBuildCount += 1;
+      canonicalSets.set(keySource, held);
+    }
+    return held.select(header, token);
   };
 }
 
