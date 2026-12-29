@@ -457,10 +457,15 @@ export class AccountManager extends Emitter {
    * @returns {Promise<Account|undefined>}
    */
   async end(key, reason) {
+    return this.#end(key, reason, false);
+  }
+
+  /** `strict`: a failure to remove the grant is thrown rather than swallowed (security events). */
+  async #end(key, reason, strict) {
     await this.#load();
     const a = this.#accounts.get(key);
     if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account } = await this.#leave(key, 'ended', { revoke: false, reason });
+    const { account } = await this.#leave(key, 'ended', { revoke: false, reason, strict });
     if (this.#activating !== key) await this.#afterLeaving(key);
     this.emit('ended', account, reason);
     this.emit('change');
@@ -518,6 +523,10 @@ export class AccountManager extends Emitter {
 
   /**
    * Ends the accounts a security event names, as `attachReceiver()` does; for SETs received another way.
+   *
+   * Rejects when the removal cannot be made — the account list or a grant cannot be read with this page's
+   * keys, or the store fails — so a receiver does not acknowledge the SET and the transmitter sends it
+   * again. Applying an event twice is harmless: an account already ended is left alone.
    * @param {import('./caep/ssf-receiver.js').SecurityEvent} evt
    * @returns {Promise<Account[]>} The accounts ended.
    */
@@ -533,7 +542,7 @@ export class AccountManager extends Emitter {
     const ended = [];
     for (const a of targets) {
       const reason = evt.reasonUser?.en ?? `Ended by a ${evt.name ?? 'security'} event.`;
-      const after = await this.end(a.key, reason);
+      const after = await this.#end(a.key, reason, true);
       if (after) ended.push(after);
     }
     return ended;
@@ -557,14 +566,21 @@ export class AccountManager extends Emitter {
     return a;
   }
 
-  async #leave(key, status, { revoke, reason }) {
+  async #leave(key, status, { revoke, reason, strict = false }) {
     await this.#load();
     const a = this.#mustGet(key);
-    const cached = await this.#tokens.get(key);
+    let cached;
+    try {
+      cached = await this.#tokens.get(key);
+    } catch {
+      // Unreadable with this page's keys: there is no grant to hand onLeave, and it is removed all the same.
+      cached = undefined;
+    }
     if (cached && this.#opts.onLeave) {
       await Promise.resolve(this.#opts.onLeave(this.get(key), { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) })).catch(() => {});
     }
-    await this.#tokens.delete(key, { revoke }).catch(() => {});
+    if (strict) await this.#tokens.delete(key, { revoke });
+    else await this.#tokens.delete(key, { revoke }).catch(() => {});
     await this.#mutate(() => {
       this.#setStatus(key, status);
       const x = this.#accounts.get(key);

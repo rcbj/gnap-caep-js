@@ -200,7 +200,14 @@ export class TokenManager extends Emitter {
   async delete(key, { revoke = false } = {}) {
     // Under the rotation lock: a rotation in flight finishes first, so it can't write its token back.
     const ts = await withLock(rotationLock(key), async () => {
-      const held = await this.get(key);
+      let held;
+      try {
+        held = await this.get(key);
+      } catch {
+        // Unreadable (a key provider that failed): removing the slot needs no key, so it is removed anyway;
+        // there is nothing to revoke with.
+        held = undefined;
+      }
       await this.#drop(key, 'removed');
       return held;
     });

@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   AccountManager, CacheStore, CAEP, clearDiscoveryCache, GNAPClient, GNAPClientError, GNAPError, GrantSet,
   DEFAULT_ENDING_EVENTS, IndexedDBCacheKeyProvider, MemoryTokenStore, RandomCacheKeyProvider, REVOKING_EVENTS, RISC, StaticCacheKeyProvider,
-  Subject, TokenManager, TransactionStore, WebStorageTokenStore,
+  SSFReceiver, Subject, TokenManager, TransactionStore, WebStorageTokenStore,
 } from '../src/index.js';
 import { resetPlaintextWarning } from '../src/cache.js';
 import { createStubAS } from './stub-as.js';
@@ -662,6 +662,90 @@ describe('review fixes', () => {
       console.warn = warn;
     }
   };
+
+  /** A real receiver on the stub's stream, polled by hand: the SETs left in the queue are the unacknowledged ones. */
+  const streamFor = async (w) => {
+    const client = await GNAPClient.discover({
+      grantEndpoint: w.as.grantEndpoint, finishUri: 'https://app.test/callback', access: ['ssf.read'], fetch: w.as.fetch,
+      transactionStore: new TransactionStore({ storage: null }),
+    });
+    const { url } = await client.createGrantRequest();
+    const grant = await client.callback(w.as.approve(url, 'receiver-owner'));
+    const r = new SSFReceiver({
+      transmitterIssuer: w.as.issuer, authorizationHeaders: (req) => client.resourceHeaders(grant, req), fetch: w.as.fetch,
+      pollIntervalMs: 60_000, onEventReceived: null,
+    });
+    r.onError(() => {});
+    await r.start();
+    const stream = w.as.state.streams.get(r.stream.stream_id);
+    return { r, stream, queue: (type, subject) => w.as.makeSet(stream, type, {}, subject).then((set) => stream.queue.set(`j-${Math.random()}`, set)) };
+  };
+
+  it('S1: a removal that fails is not acknowledged, and is applied when the SET comes again', async () => {
+    const w = await stubWorld();
+    try {
+      const backing = new MemoryTokenStore();
+      let failDeletes = 0;
+      const flaky = {
+        get: (k) => backing.get(k), set: (k, v) => backing.set(k, v),
+        compareAndSet: (k, e, v) => backing.compareAndSet(k, e, v),
+        delete: (k) => {
+          if (failDeletes-- > 0) throw new Error('store unavailable');
+          backing.delete(k);
+        },
+        defaultCacheKeyProvider: backing.defaultCacheKeyProvider,
+      };
+      const m = await (await w.manager(flaky)).init();
+      const alice = await w.add(m, 'alice');
+      const { r, stream, queue } = await streamFor(w);
+      m.attachReceiver(r);
+      await queue(CAEP.SESSION_REVOKED, Subject.issSub(alice.iss, 'alice'));
+      failDeletes = 1;
+      await r.poll();
+      await r.poll();
+      assert.equal(stream.queue.size, 1, 'not acknowledged: the grant is still cached');
+      await r.poll();
+      await r.poll();
+      assert.equal(stream.queue.size, 0, 'acknowledged once applied');
+      await m.init();
+      assert.equal(m.get(alice.key).status, 'ended');
+      assert.equal(await new TokenManager(fakeClient(), { store: flaky, namespace: 'gnap-caep-client:accounts', autoRefresh: false }).get(alice.key), undefined);
+      const again = await m.revokeForEvent({ type: CAEP.SESSION_REVOKED, name: 'session-revoked', subject: Subject.issSub(alice.iss, 'alice'), jti: 'same' });
+      assert.deepEqual(again, [], 'a redelivery of an applied event changes nothing');
+      await r.stop();
+    } finally {
+      w.close();
+    }
+  });
+
+  it('S1: a page that holds only k1 does not acknowledge an event about entries under k2; one holding both does', async () => {
+    const w = await stubWorld();
+    try {
+      const keys = rotationPair();
+      const shared = appStore();
+      const a = await (await w.manager(shared, { cacheKeyProvider: keys.A })).init();
+      const alice = await w.add(a, 'alice');
+      const b = await w.manager(shared, { cacheKeyProvider: keys.B });
+      const { r, stream, queue } = await streamFor(w);
+      const detachB = b.attachReceiver(r);
+      await queue(CAEP.SESSION_REVOKED, Subject.issSub(alice.iss, 'alice'));
+      await r.poll();
+      await r.poll();
+      assert.equal(stream.queue.size, 1, 'B does not acknowledge');
+      await a.init();
+      assert.equal(a.get(alice.key).status, 'signed-in', 'and changed nothing');
+      detachB();
+      a.attachReceiver(r);
+      await r.poll();
+      await r.poll();
+      assert.equal(stream.queue.size, 0, 'A applies and acknowledges it');
+      await a.init();
+      assert.equal(a.get(alice.key).status, 'ended');
+      await r.stop();
+    } finally {
+      w.close();
+    }
+  });
 
   it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {
     const w = await stubWorld();
