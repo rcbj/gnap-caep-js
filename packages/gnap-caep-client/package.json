@@ -1,6 +1,6 @@
 {
   "name": "gnap-caep-client",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "In-browser GNAP (RFC 9635) client instance: HTTP-message-signature key proofs, redirect interaction, subject information for user sign-in, key-bound token caching and rotation, and a Shared Signals (SSF) / CAEP event receiver",
   "homepage": "https://rcbj.github.io/gnap-caep-js/",
   "repository": {
