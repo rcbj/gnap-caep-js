@@ -226,7 +226,10 @@ const receiver = new SSFReceiver({
 | `eventsRequested` | every CAEP type | The event types a new stream asks for. |
 | `pollIntervalMs`, `maxEvents` | `5000`, `25` | Polling. |
 | `maxPollBackoffMs` | `60000` | A failed poll (other than 401) is retried after twice the interval, then four times, up to this. A success goes back to the interval. |
-| `maxDeliveryAttempts` | `5` | Redeliveries of a SET whose handler threw, before it is acknowledged anyway. |
+| `retryWindowMs` | `900000` (15 minutes) | How long a SET whose handler threw is left unacknowledged for the transmitter to send again. It is never acknowledged while a handler fails; after the window it is reported in `setErrs` and its failed handlers are re-run here at the start of every later poll and `receiveSet()` (`onError` gets `handler_deferred` once). |
+| `retryListSize` | `10000` | The most SETs kept for re-running; when full the oldest is dropped (`retry_list_full`). |
+| `now` | `Date.now` | The clock the window is measured with. |
+| `maxDeliveryAttempts` | — | No longer used; accepted and ignored. |
 | `maxSetAgeSec` | `0` (none) | Refuse SETs older than this. |
 | `onEventReceived` | `logEventReceived` | Runs for every event before the typed handlers; `null` turns it off. |
 | `trustedPollOrigins` | — | Origins besides the transmitter's that the poll endpoint may be on. |
