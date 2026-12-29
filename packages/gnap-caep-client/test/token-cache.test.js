@@ -747,6 +747,25 @@ describe('review fixes', () => {
     }
   });
 
+  it('S2: an account-wide event with a complex subject matches on its user; only session-revoked narrows by session', async () => {
+    const w = await stubWorld();
+    try {
+      const m = await (await w.manager(new MemoryTokenStore())).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      const aboutAnother = (sub) => Subject.complex({ user: Subject.issSub(alice.iss, sub), session: Subject.opaque('gnap-grant:some-other-grant') });
+      assert.deepEqual(await m.revokeForEvent({ type: CAEP.SESSION_REVOKED, name: 'session-revoked', subject: aboutAnother('alice'), jti: '1' }), [],
+        'session-revoked about a grant not held here ends nothing');
+      const ended = await m.revokeForEvent({ type: RISC.CREDENTIAL_COMPROMISE, name: 'credential-compromise', subject: aboutAnother('alice'), jti: '2' });
+      assert.deepEqual(ended.map((x) => x.sub), ['alice'], 'credential-compromise ends the person, whatever session it names');
+      assert.equal(m.get(bob.key).status, 'signed-in');
+      const ended2 = await m.revokeForEvent({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject: aboutAnother('bob'), jti: '3' });
+      assert.deepEqual(ended2.map((x) => x.sub), ['bob']);
+    } finally {
+      w.close();
+    }
+  });
+
   it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {
     const w = await stubWorld();
     try {

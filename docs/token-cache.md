@@ -118,8 +118,8 @@ const detach = accounts.attachReceiver(receiver);                       // DEFAU
 | Event | In the default `endOn` | Ends |
 |---|---|---|
 | CAEP `session-revoked` | yes | the account holding the grant or token named (`gnap-grant:<id>`, `gnap-token:<jti>` in a complex subject's `session`); for a subject naming only the person, each of that person's accounts; for the AS's own sign-on session, the accounts of the `user` named |
-| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | yes | the person's accounts |
-| CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | **no**: only when named in `endOn` | the person's accounts (the next use signs in again) |
+| RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | yes | the person's accounts; a complex subject is matched on its `user` alone, whatever `session` it also names |
+| CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | **no**: only when named in `endOn` | the person's accounts (the next use signs in again), matched on the `user` as above |
 
 **Ending accounts on CAEP `credential-change`, `token-claims-change` or RISC `identifier-changed` is opt-in.** These events do not always mean the grant is gone, and an application may prefer to rotate the token or ask the person again. By default `attachReceiver()` does nothing for them, and the receiver's own handlers still run. To act on them, name them in `endOn` together with the defaults:
 

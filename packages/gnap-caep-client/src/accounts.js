@@ -500,8 +500,9 @@ export class AccountManager extends Emitter {
    * `receiver` names, for each event in `endOn`. By default (`DEFAULT_ENDING_EVENTS`) that is CAEP
    * `session-revoked` and RISC `sessions-revoked`, `account-disabled`, `account-purged` and
    * `credential-compromise`; add CAEP `credential-change`, `token-claims-change` or RISC
-   * `identifier-changed` (or all of `REVOKING_EVENTS`) to end accounts on those too. An event naming a grant or token
-   * (`gnap-grant:` / `gnap-token:` in a complex subject's `session`) ends only the account holding it; one
+   * `identifier-changed` (or all of `REVOKING_EVENTS`) to end accounts on those too. A `session-revoked` naming a grant or token
+   * (`gnap-grant:` / `gnap-token:` in a complex subject's `session`) ends only the account holding it; every
+   * other event is about the person, and a complex subject is matched on its `user` alone; one
    * naming only the person ends each of that person's accounts; a `session-revoked` about the authorization
    * server's own sign-on session (a session this page never learns) ends the accounts of the `user` it
    * names. An event naming nobody signed in here changes nothing.
@@ -534,7 +535,10 @@ export class AccountManager extends Emitter {
     await this.#load();
     const live = (a) => a.status === 'signed-in' || a.status === 'tokens-missing';
     const subject = evt?.subject;
-    let targets = subject ? this.accountsForSubject(subject).filter(live) : [];
+    // Only a session-revoked is about one session. Every other event is about the person, so a complex
+    // subject is matched on its user alone: the session it also names does not narrow it.
+    const about = subject && evt.type !== CAEP.SESSION_REVOKED && subject.format === 'complex' && subject.user ? subject.user : subject;
+    let targets = about ? this.accountsForSubject(about).filter(live) : [];
     if (!targets.length && evt?.type === CAEP.SESSION_REVOKED && subject?.format === 'complex' && subject.user
       && subject.session?.format === 'opaque' && !/^gnap-(grant|token):/.test(String(subject.session.id ?? ''))) {
       targets = this.accountsForSubject(subject.user).filter(live);
