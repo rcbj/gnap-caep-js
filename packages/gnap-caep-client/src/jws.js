@@ -27,13 +27,6 @@ import { PROVIDERS } from './crypto/providers.js';
 const joseVerifyJwt = /** @type {NonNullable<import('./crypto/providers.js').JoseProvider['verifyJwt']>} */ (PROVIDERS.standard.verifyJwt);
 /** The base64url members of a public JWK, each of which must be canonical for the key to be used. */
 const KEY_MEMBERS = ['x', 'y', 'n', 'e', 'pub'];
-/**
- * Per caller's key source, jose's own key selection over the canonical keys of the set it last held, and
- * that set's JSON (jose's `jwks()` returns a fresh copy each time, so the content is what is compared). A
- * race fills it twice with equal values, which is harmless.
- * @type {WeakMap<object, { json: string, local: ReturnType<typeof createLocalJWKSet> }>}
- */
-const canonicalSets = new WeakMap();
 const NONE_HEADER = base64url.encode(JSON.stringify({ alg: 'none' }));
 const utf8 = new TextEncoder();
 
@@ -142,31 +135,31 @@ function hasCanonicalMembers(jwk) {
 }
 
 /**
- * The key source jose's `jwtVerify` is given: the caller's JWK Set, loaded and refreshed by its own rules
- * (the call to it does that, and picks a key as before), then jose's own selection again over only the
- * keys whose members are canonical. A key source that is not a jose JWK Set is passed through as it is.
+ * The key source jose's `jwtVerify` is given: the caller's JWK Set, which loads and refreshes itself by its
+ * own rules and picks the key as before. When every key that could be the one (those with the token's
+ * `kid`, or every key when it names none) has canonical members, that pick stands. Otherwise jose's own
+ * selection runs again, over only the canonical keys of the set as it is now. A key source that is not a
+ * jose JWK Set is passed through as it is. Nothing is cached, so a refreshed set is always what is read.
  * @param {any} keySource
  */
 function canonicalKeys(keySource) {
   if (typeof keySource !== 'function' || typeof keySource.jwks !== 'function') return keySource;
   /** @param {any} header @param {any} token */
   return async (header, token) => {
+    let key;
     try {
-      await keySource(header, token);
+      key = await keySource(header, token);
     } catch (err) {
       // Several keys fit: a non-canonical copy among them may be what made the choice ambiguous, so the
       // canonical keys decide. Anything else (no key, a set that could not be fetched) is the answer.
       if (!(err instanceof errors.JWKSMultipleMatchingKeys)) throw err;
     }
-    const set = keySource.jwks();
-    const json = JSON.stringify(set ?? null);
-    let held = canonicalSets.get(keySource);
-    if (held?.json !== json) {
-      const keys = (Array.isArray(set?.keys) ? set.keys : []).filter((k) => k && typeof k === 'object' && hasCanonicalMembers(k));
-      held = { json, local: createLocalJWKSet({ keys }) };
-      canonicalSets.set(keySource, held);
-    }
-    return held.local(header, token);
+    const keys = keySource.jwks()?.keys;
+    const all = Array.isArray(keys) ? keys.filter((k) => k && typeof k === 'object') : [];
+    const kid = header?.kid;
+    const candidates = kid === undefined ? all : all.filter((k) => k.kid === kid);
+    if (key !== undefined && candidates.every(hasCanonicalMembers)) return key;
+    return createLocalJWKSet({ keys: all.filter(hasCanonicalMembers) })(header, token);
   };
 }
 
