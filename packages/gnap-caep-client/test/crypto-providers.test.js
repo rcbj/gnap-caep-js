@@ -5,7 +5,7 @@ import { createLocalJWKSet } from 'jose';
 import { ASYMMETRIC_JWS_ALGS, CLIENT_KEY_ALGS, ClientKey } from '../src/index.js';
 import { JWS_ALGORITHMS, rowFor, signerFor, verifiedByStandard, verifierFor } from '../src/crypto/algorithms.js';
 import { PROVIDERS } from '../src/crypto/providers.js';
-import { verifyJwt, verifySignatureBytes } from '../src/jws.js';
+import { canonicalSetBuilds, verifyJwt, verifySignatureBytes } from '../src/jws.js';
 
 /**
  * The provider table (src/crypto/algorithms.js): it covers exactly what the library verifies and signs,
@@ -220,3 +220,70 @@ describe('base64url segments are decoded strictly', () => {
 function errorsLike(e) {
   return typeof e?.code === 'string' && e.code.startsWith('ERR_J');
 }
+
+describe('the canonical key set is kept per key source', () => {
+  const ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const bend = (s) => s.slice(0, -1) + ALPHABET[ALPHABET.indexOf(s.at(-1)) ^ 1];
+  const es256 = vectors.find((v) => v.file === 'jws/ES256.json').data;
+  const es384 = vectors.find((v) => v.file === 'jws/ES384.json').data;
+  const good = es256.jwks.keys[0];
+  // A copy of the token's key under the same kid whose `x` is not canonical: jose's own pick is ambiguous,
+  // so the canonical keys decide, and the canonical set is what is used.
+  const bent = { ...good, x: bend(good.x) };
+
+  /** A JWK Set shaped like jose's remote one: `jwks()` hands out a fresh copy, and `refresh` replaces it. */
+  function keySource(keys) {
+    let current = { keys };
+    let select = createLocalJWKSet(current);
+    const source = (header, token) => select(header, token);
+    source.jwks = () => structuredClone(current);
+    source.refresh = (next) => {
+      current = { keys: next };
+      select = createLocalJWKSet(current);
+    };
+    return source;
+  }
+  const verifyWith = (source) => verifyJwt(es256.token, source, { algorithms: ASYMMETRIC_JWS_ALGS });
+
+  it('builds it once per set content, again after a refresh changes the set, and never serves a stale one', async () => {
+    const source = keySource([bent, good]);
+    const start = canonicalSetBuilds();
+    for (let i = 0; i < 5; i++) assert.equal((await verifyWith(source)).payload.jti, es256.payload.jti);
+    assert.equal(canonicalSetBuilds() - start, 1);
+
+    source.refresh([bent, good, es384.jwks.keys[0]]);
+    assert.equal((await verifyWith(source)).payload.jti, es256.payload.jti);
+    assert.equal((await verifyWith(source)).payload.jti, es256.payload.jti);
+    assert.equal(canonicalSetBuilds() - start, 2);
+
+    // The token's key is gone after this refresh; a kept set would still verify it.
+    source.refresh([bent, es384.jwks.keys[0]]);
+    await assert.rejects(verifyWith(source));
+    assert.equal(canonicalSetBuilds() - start, 3);
+  });
+
+  it('a set whose candidate keys are all canonical needs no canonical set', async () => {
+    const source = keySource([good, { ...es384.jwks.keys[0], x: bend(es384.jwks.keys[0].x) }]);
+    const start = canonicalSetBuilds();
+    assert.equal((await verifyWith(source)).payload.jti, es256.payload.jti);
+    assert.equal(canonicalSetBuilds() - start, 0);
+  });
+
+  it('concurrent verifications started together all verify, and the set is kept for the next', async () => {
+    const source = keySource([bent, good]);
+    const start = canonicalSetBuilds();
+    /** @type {() => void} */
+    let release = () => {};
+    const barrier = new Promise((resolve) => { release = resolve; });
+    const runs = Array.from({ length: 20 }, async () => {
+      await barrier;
+      return (await verifyWith(source)).payload.jti;
+    });
+    release();
+    for (const jti of await Promise.all(runs)) assert.equal(jti, es256.payload.jti);
+    const built = canonicalSetBuilds() - start;
+    assert.ok(built >= 1 && built <= 20, String(built));
+    assert.equal((await verifyWith(source)).payload.jti, es256.payload.jti);
+    assert.equal(canonicalSetBuilds() - start, built);
+  });
+});
