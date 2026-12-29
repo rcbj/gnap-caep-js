@@ -16,7 +16,8 @@ import { createStubAS } from './stub-as.js';
 const SECRET_AT = 'at-SECRET-access-token-value';
 const SECRET_MT = 'mt-SECRET-management-token';
 const SECRET_CT = 'ct-SECRET-continuation-token';
-const SECRETS = /SECRET|eyJ/;
+// A JWT starts with the base64url of {"alg", eyJhbGci; a bare "eyJ" turns up in random ciphertext by chance.
+const SECRETS = /SECRET|eyJhbGci/;
 
 let counter = 0;
 /** A grant as a GNAP rotation would give it, with recognisable token values. */
@@ -991,7 +992,7 @@ describe('review fixes', () => {
       await r.poll(); // sends the refusal; the re-application still fails
       assert.equal(stream.queue.size, 0);
       failDeletes = false;
-      await new Promise((res) => setTimeout(res, 5));
+      await new Promise((res) => setTimeout(res, 1100)); // a later second than the iat
       await w.add(later, 'alice'); // a sign-in after the event was issued
       await r.poll(); // re-applied
       await later.init();
@@ -1019,6 +1020,7 @@ describe('review fixes', () => {
       assert.equal(await run({}, 30_000), 1, 'signed in 30 s after the iat: ended');
       assert.equal(await run({}, 90_000), 0, 'signed in 90 s after it: survives');
       assert.equal(await run({ retryClockSkewMs: 0 }, 30_000), 0, 'with the tolerance off, 30 s after survives');
+      assert.equal(await run({ retryClockSkewMs: 0 }, 0), 1, 'with it off, a sign-in in the same second as the iat is ended');
     } finally {
       w.close();
     }

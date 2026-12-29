@@ -568,7 +568,9 @@ export class AccountManager extends Emitter {
     }
     if (evt?.reapplied && Number.isFinite(evt.iat)) {
       const issued = evt.iat * 1000 + Math.max(0, Number(this.#opts.retryClockSkewMs) || 0);
-      targets = targets.filter((a) => (a.signedInAt ?? a.addedAt ?? 0) <= issued);
+      // iat is in whole seconds: a sign-in in the same second as the event counts as at it.
+      const second = (ms) => Math.floor(ms / 1000) * 1000;
+      targets = targets.filter((a) => second(a.signedInAt ?? a.addedAt ?? 0) <= issued);
     }
     const ended = [];
     for (const a of targets) {
