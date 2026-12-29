@@ -628,6 +628,39 @@ describe('provider failures, unknown key ids, versions, shared keys, eviction', 
   });
 });
 
+describe('review fixes', () => {
+  it('S4: an envelope whose base64url is not canonical is malformed, and deleted', async () => {
+    const ALPHA = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing);
+    let pad = '';
+    let slot;
+    let env;
+    for (;;) {
+      await cache.set('b', { pad });
+      slot = await cache.slot('b');
+      env = backing.get(slot);
+      if (env.ct.length % 4 !== 0) break;
+      pad += 'x';
+    }
+    const last = env.ct.at(-1);
+    const twin = ALPHA[ALPHA.indexOf(last) ^ 1]; // the same bytes, different unused bits
+    backing.set(slot, { ...env, ct: env.ct.slice(0, -1) + twin });
+    assert.equal(await cache.get('b'), undefined, 'non-canonical trailing bits');
+    assert.equal(backing.get(slot), undefined, 'deleted');
+    await cache.set('b', { pad });
+    env = backing.get(slot);
+    for (const ct of [env.ct.replace(/-/g, '+'), `${env.ct}=`, `${env.ct} `]) {
+      if (ct === env.ct) continue;
+      backing.set(slot, { ...env, ct });
+      assert.equal(await cache.get('b'), undefined, ct.slice(-4));
+      assert.equal(backing.get(slot), undefined);
+      await cache.set('b', { pad });
+      env = backing.get(slot);
+    }
+  });
+});
+
 describe('pending grants', () => {
   it('keeps each under a random id of its own, never the finish nonce, and shows the nonce nowhere', async () => {
     clearDiscoveryCache();

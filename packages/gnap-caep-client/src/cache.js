@@ -305,10 +305,16 @@ function aad(...parts) {
   return out;
 }
 
+/**
+ * Strict base64url: only the URL-safe alphabet, no padding, and the canonical encoding of what it decodes
+ * to (no stray low bits in the last character). Anything else throws, and is a malformed envelope.
+ */
 function fromBase64url(s) {
-  const bin = atob(String(s).replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(String(s).length / 4) * 4, '='));
+  if (typeof s !== 'string' || !/^[A-Za-z0-9_-]*$/.test(s) || s.length % 4 === 1) throw new TypeError('not base64url');
+  const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(s.length / 4) * 4, '='));
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  if (base64url(out) !== s) throw new TypeError('not canonical base64url');
   return out;
 }
 
