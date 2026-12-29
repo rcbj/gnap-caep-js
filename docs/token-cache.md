@@ -121,11 +121,32 @@ const detach = accounts.attachReceiver(receiver);                       // DEFAU
 | RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` | yes | the person's accounts |
 | CAEP `credential-change`, `token-claims-change`, RISC `identifier-changed` | **no**: only when named in `endOn` | the person's accounts (the next use signs in again) |
 
+**Ending accounts on CAEP `credential-change`, `token-claims-change` or RISC `identifier-changed` is opt-in.** These events do not always mean the grant is gone, and an application may prefer to rotate the token or ask the person again. By default `attachReceiver()` does nothing for them, and the receiver's own handlers still run. To act on them, name them in `endOn` together with the defaults:
+
+```js
+import { CAEP, DEFAULT_ENDING_EVENTS, RISC } from 'gnap-caep-client';
+
+accounts.attachReceiver(receiver, {
+  endOn: [...DEFAULT_ENDING_EVENTS, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE, RISC.IDENTIFIER_CHANGED],
+});
+```
+
+Ending an account is how its cached tokens are removed: its grant is deleted from the shared cache, and the account stays listed as `ended` until `reauthenticate()` signs the person in again. No option removes the tokens and leaves the account signed in.
+
 `DEFAULT_ENDING_EVENTS` is the default list and `REVOKING_EVENTS` every event it can act on. An event about nobody signed in here changes nothing, and the receiver's other handlers still run. `accounts.revokeForEvent(event)` ends the accounts any event names, for a SET received another way. Nothing is attached unless the application calls `attachReceiver()`.
 
 ## Pending grants
 
-Between the redirect to the AS and the finish, `GNAPClient` keeps each pending grant in its `transactionStore` (sessionStorage by default). The pending id is a random value of its own (32 bytes, base64url). The pending grant is sealed the same way as a cache entry, with `transactionKeyProvider`. By default that is the non-extractable key kept in IndexedDB. Where IndexedDB is not usable, that key would not survive the redirect, so the pending grant is kept unsealed, as before. The finish is still recognised by its interaction hash, and each pending grant is single use.
+Between the redirect to the AS and the finish, `GNAPClient` keeps each pending grant in its `transactionStore` (sessionStorage by default). The pending id is a random value of its own (32 bytes, base64url). The pending grant is sealed the same way as a cache entry, with `transactionKeyProvider`. By default that is the non-extractable key kept in IndexedDB. The finish is still recognised by its interaction hash, and each pending grant is single use.
+
+**When it is kept unsealed.** With the default provider, the pending grant is kept unsealed, exactly as before this version, in these cases:
+
+- the page has no usable IndexedDB (missing, blocked as in some private-browsing modes, or failing);
+- the code runs under Node.js, which has no IndexedDB.
+
+The reason is the redirect. The pending grant has to be read again after the browser comes back from the AS, on a new page load. Without IndexedDB the only key available is one held in memory, and that key is gone once the page navigates away. Sealing with it would make every finish fail. So the default keeps the pending grant readable, and sign-in still works. An unsealed pending grant holds the client nonce, the AS's nonce and the continuation, in sessionStorage for this tab.
+
+**How to have it sealed anyway.** Pass `GNAPClient` a `transactionKeyProvider` that gives the same key on the page load that handles the finish. One example is a `StaticCacheKeyProvider` built from a key the application fetches from its own server on each load; another is a provider of the application's own over some storage that outlives the page. A provider without an `inMemory()` method is always used to seal. Do not pass a `RandomCacheKeyProvider`: its key lives only in memory, so the finish would match no pending grant.
 
 ## Redaction
 
