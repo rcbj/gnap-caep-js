@@ -120,3 +120,24 @@ export function withLock(name, fn) {
   tail.then(() => { if (localLocks.get(name) === tail) localLocks.delete(name); });
   return run;
 }
+
+/**
+ * Runs `fn` holding the lock `name` only if nobody holds it now; otherwise does nothing and resolves
+ * undefined. For work that may be skipped, and that can run inside the holder's own critical section.
+ * @template T
+ * @param {string} name
+ * @param {() => Promise<T>} fn
+ * @returns {Promise<T|undefined>}
+ */
+export function tryWithLock(name, fn) {
+  if (globalThis.navigator?.locks?.request) {
+    return globalThis.navigator.locks.request(name, { ifAvailable: true }, (lock) => (lock ? fn() : undefined));
+  }
+  if (localLocks.has(name)) return Promise.resolve(undefined);
+  return withLock(name, fn);
+}
+
+/** The lock one grant's rotations, deletes and write-backs share, across this origin's tabs. */
+export function rotationLock(key) {
+  return `gnap-caep-client:rotate:${key}`;
+}

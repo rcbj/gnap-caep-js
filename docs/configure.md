@@ -150,7 +150,9 @@ const grant = await tokens.getTokenSet('user');        // rotated first when due
 
 | Option | Default | Effect |
 |---|---|---|
-| `store` | `MemoryTokenStore` | Where grants are kept. |
+| `store` | `MemoryTokenStore` | Where grants are kept: encrypted, at hashed slots ([the token cache](token-cache.md)). |
+| `cacheKeyProvider` | the store's own key; none for a store of your own | The keys a store of your own is encrypted with. |
+| `idleTimeout`, `absoluteLifetime` | 24 hours, 30 days | Milliseconds; checked at read, `0` turns one off. |
 | `refreshSkewSec` | `60` | Rotate this early, capped at half the token's lifetime. |
 | `autoRefresh` | `true` | Rotate in the background before expiry. |
 | `minRefreshDelayMs`, `retryDelayMs` | `1000`, `5000` | Scheduling. |
@@ -175,6 +177,9 @@ const accounts = await new AccountManager(client, {
 | `rememberSignedOutDays` | `30` | How long a signed-out account stays listed. |
 | `refreshSkewSec` | `60` | As for `TokenManager`. |
 | `broadcast` | `true` | Tell this origin's other tabs about changes. |
+| `cacheKeyProvider`, `idleTimeout`, `absoluteLifetime` | as for `TokenManager` | See [the token cache](token-cache.md). |
+
+`accounts.attachReceiver(receiver)` ends the accounts a CAEP `session-revoked` or RISC session-ending event names (`endOn` adds `credential-change`, `token-claims-change`, `identifier-changed`); nothing is attached unless you call it ([the token cache](token-cache.md#revocation-on-shared-signals)).
 
 Which store to choose:
 
@@ -183,6 +188,8 @@ Which store to choose:
 | `MemoryTokenStore` | nothing | no | Smallest exposure; sign in after every reload. |
 | `WebStorageTokenStore` (sessionStorage) | reloads, the trip to the AS | no | One sign-in per tab. |
 | `IndexedDBTokenStore` | closing the browser | yes | Any tab can switch to any cached account. Pair it with `IndexedDBKeyStore`. |
+
+Every one of them holds its entries encrypted with a non-extractable AES-GCM key (in IndexedDB for the persistent ones, falling back to memory), at slots named by an HMAC: [the token cache](token-cache.md).
 
 ## Turning CAEP and RISC off: `signals`
 
@@ -219,7 +226,14 @@ const receiver = new SSFReceiver({
 | `eventsRequested` | every CAEP type | The event types a new stream asks for. |
 | `pollIntervalMs`, `maxEvents` | `5000`, `25` | Polling. |
 | `maxPollBackoffMs` | `60000` | A failed poll (other than 401) is retried after twice the interval, then four times, up to this. A success goes back to the interval. |
-| `maxDeliveryAttempts` | `5` | Redeliveries of a SET whose handler threw, before it is acknowledged anyway. |
+| `retryWindowMs` | `900000` (15 minutes) | How long a SET whose handler threw is left unacknowledged for the transmitter to send again, counted from its first failure; a SET issued longer ago than this is past it at once. It is never acknowledged while a handler fails; after the window it is reported in `setErrs` and its failed handlers are re-run here at the start of every later poll and `receiveSet()` (`onError` gets `handler_deferred` once). |
+| `retryListSize` | `10000` | The most SETs kept for re-running; when full the oldest is dropped (`retry_list_full`). |
+| `absoluteLifetime` | `2592000000` (30 days) | The token cache's absolute lifetime, which sets a retry-list entry's deadline: its first failure + `retryWindowMs` + this + 60 s (30 days when `0`). Dropped entries are logged once per pass (`retry_deadline_passed`). |
+| `retryBudget` | `100` | The most retry-list entries one poll or `receiveSet()` re-applies; the next call starts after them (`retry_budget_exhausted`, logged once). |
+| `retryBudgetMs` | `2000` | The most time one call spends on the retry list. |
+| `failureTrackSize` | `10000` | How many SETs' first failures are remembered. A SET whose first failure was pushed out counts as past its window when it fails again. |
+| `now` | `Date.now` | The clock the window is measured with. |
+| `maxDeliveryAttempts` | — | No longer used; accepted and ignored. |
 | `maxSetAgeSec` | `0` (none) | Refuse SETs older than this. |
 | `onEventReceived` | `logEventReceived` | Runs for every event before the typed handlers; `null` turns it off. |
 | `trustedPollOrigins` | — | Origins besides the transmitter's that the poll endpoint may be on. |

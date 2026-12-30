@@ -11,7 +11,11 @@ export class GNAPClientError extends Error {
     this.name = this.constructor.name;
     this.code = code;
     this.status = status;
-    this.response = response;
+    /** @type {unknown} */
+    this.response = undefined;
+    // The response body can carry tokens (a grant that failed validation): readable as err.response, but
+    // left out of JSON.stringify(err), util.inspect(err) and the console's object view.
+    Object.defineProperty(this, 'response', { value: response, enumerable: false, writable: true, configurable: true });
   }
 }
 

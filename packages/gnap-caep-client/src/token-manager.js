@@ -1,7 +1,8 @@
+import { CacheStore } from './cache.js';
 import { GNAPClientError, GNAPError } from './errors.js';
 import { GrantSet } from './grant-set.js';
 import { MemoryTokenStore } from './stores.js';
-import { Emitter, withLock } from './util.js';
+import { Emitter, rotationLock, withLock } from './util.js';
 
 const MAX_TIMEOUT_MS = 2 ** 31 - 1;
 
@@ -16,7 +17,10 @@ const FATAL_ROTATION_ERRORS = ['invalid_rotation', 'invalid_continuation', 'inva
  * - With `autoRefresh` (default), a timer rotates each token `refreshSkewSec` before it expires.
  * - Concurrent rotations for the same key are coalesced into one request; across tabs sharing a store, a
  *   rotation holds a Web Lock and reuses the token another tab has just obtained, so a management token
- *   is never presented twice.
+ *   is never presented twice. The new grant is written back by compare-and-set against the entry the
+ *   rotation started from, so a grant deleted meanwhile (signed out, revoked) is never written back.
+ * - Every entry is kept through a `CacheStore`: encrypted, at a slot named by an HMAC of the key, and
+ *   checked against `idleTimeout` and `absoluteLifetime` when read (docs/token-cache.md).
  *
  * Events:
  *   "rotated"         (key, grantSet)  — a new access token obtained by rotation
@@ -26,6 +30,7 @@ const FATAL_ROTATION_ERRORS = ['invalid_rotation', 'invalid_continuation', 'inva
  */
 export class TokenManager extends Emitter {
   #client;
+  /** @type {CacheStore} */
   #store;
   #timers = new Map();
   #wanted = new Set();
@@ -34,14 +39,24 @@ export class TokenManager extends Emitter {
 
   /**
    * @param {import('./gnap-client.js').GNAPClient} client
-   * @param {{ store?: import('./stores.js').TokenStore, refreshSkewSec?: number, autoRefresh?: boolean, minRefreshDelayMs?: number, retryDelayMs?: number }} [opts]
+   * @param {{ store?: import('./stores.js').TokenStore|CacheStore, refreshSkewSec?: number, autoRefresh?: boolean,
+   *   minRefreshDelayMs?: number, retryDelayMs?: number,
+   *   cacheKeyProvider?: import('./cache.js').CacheKeyProvider, idleTimeout?: number, absoluteLifetime?: number,
+   *   namespace?: string }} [opts]
+   *   `cacheKeyProvider`: the keys an application-supplied store is encrypted with (the library's own stores
+   *   bring theirs). `idleTimeout` (default 24 h) and `absoluteLifetime` (default 30 days) are milliseconds,
+   *   `0` turning that one off. `namespace` (default "gnap-caep-client:tokens") binds the entries to this cache.
    */
-  constructor(client, { store = new MemoryTokenStore(), refreshSkewSec = 60, autoRefresh = true, minRefreshDelayMs = 1000, retryDelayMs = 5000 } = {}) {
+  constructor(client, { store = new MemoryTokenStore(), refreshSkewSec = 60, autoRefresh = true, minRefreshDelayMs = 1000, retryDelayMs = 5000,
+    cacheKeyProvider, idleTimeout, absoluteLifetime, namespace = 'gnap-caep-client:tokens' } = {}) {
     super();
     this.#client = client;
-    this.#store = store;
+    this.#store = store instanceof CacheStore ? store : new CacheStore(store, { cacheKeyProvider, idleTimeout, absoluteLifetime, namespace });
     this.#opts = { refreshSkewSec, autoRefresh, minRefreshDelayMs, retryDelayMs };
   }
+
+  /** The cache this manager keeps its grants in. */
+  get cache() { return this.#store; }
 
   /**
    * Stores a grant for a key and (unless `schedule: false`) schedules its proactive rotation.
@@ -52,7 +67,7 @@ export class TokenManager extends Emitter {
    */
   async set(key, grantSet, { schedule = true } = {}) {
     const ts = GrantSet.from(grantSet);
-    await this.#store.set(key, ts.toJSON());
+    await this.#store.set(key, ts.serialize());
     if (schedule) this.#wanted.add(key);
     else this.unschedule(key);
     this.#schedule(key, ts);
@@ -85,8 +100,19 @@ export class TokenManager extends Emitter {
    * @returns {Promise<GrantSet|undefined>} The cached grant (possibly expired) for key.
    */
   async get(key) {
-    const raw = await this.#store.get(key);
-    return raw ? GrantSet.from(raw) : undefined;
+    return (await this.#entry(key))?.ts;
+  }
+
+  /** The cached entry for key; an entry past its lifetime is deleted and "expired" emitted. */
+  async #entry(key) {
+    const e = await this.#store.read(key);
+    if (!e) return undefined;
+    if (!('value' in e)) {
+      this.unschedule(key);
+      this.emit('expired', key);
+      return undefined;
+    }
+    return { ts: GrantSet.from(e.value), version: e.version, createdAt: e.createdAt };
   }
 
   /**
@@ -95,28 +121,62 @@ export class TokenManager extends Emitter {
    * @returns {Promise<GrantSet>}
    */
   rotate(key) {
+    return this.#rotate(key);
+  }
+
+  /**
+   * `seen`: the grant the caller decided to rotate. When another rotation has replaced it by the time the
+   * lock is held, that one's token is used rather than rotating a second time.
+   */
+  #rotate(key, seen) {
     const existing = this.#inflight.get(key);
     if (existing) return existing;
     const p = (async () => {
-      const before = await this.get(key);
+      const before = seen ?? await this.get(key);
       if (!before) throw new GNAPClientError(`No tokens cached for ${key}`, { code: 'no_tokens' });
       try {
         return await withLock(rotationLock(key), async () => {
           // Another tab sharing the store may have rotated while this one waited for the lock.
-          const current = await this.get(key);
-          if (!current) throw new GNAPClientError(`Tokens for ${key} were removed`, { code: 'no_tokens' });
+          let entry = await this.#entry(key);
+          if (!entry) throw new GNAPClientError(`Tokens for ${key} were removed`, { code: 'no_tokens' });
+          const current = entry.ts;
           if (current.access_token !== before.access_token && !current.isExpired(this.#opts.refreshSkewSec)) {
             this.#schedule(key, current);
             return current;
           }
-          const next = await this.#client.rotate(current);
-          // Deleted while the request was in flight (by another tab): the new token is revoked rather than
-          // left valid at the AS.
-          if (!(await this.#store.get(key))) {
-            await this.#client.revokeToken(next).catch(() => {});
-            throw new GNAPClientError(`Tokens for ${key} were removed during rotation`, { code: 'no_tokens' });
+          let next;
+          try {
+            next = await this.#client.rotate(current);
+          } catch (err) {
+            // The AS refused the token just sent: if another process sharing the store rotated it first,
+            // its token is the one to use; otherwise the grant is gone (and dropped below).
+            if (err instanceof GNAPError && err.error === 'invalid_rotation') {
+              const again = await this.#entry(key);
+              if (again && again.ts.access_token !== current.access_token && !again.ts.isExpired()) {
+                this.#schedule(key, again.ts);
+                return again.ts;
+              }
+            }
+            throw err;
           }
-          await this.set(key, next, { schedule: this.#wanted.has(key) });
+          // Written back only over the entry the rotation started from. Deleted meanwhile (signed out, or
+          // revoked by a security event, in any tab): the new token is revoked rather than left valid at the
+          // AS, and the entry stays deleted.
+          for (let attempt = 0; ; attempt++) {
+            if (await this.#store.compareAndSet(key, entry, next.serialize())) break;
+            const now = await this.#entry(key);
+            if (!now || now.ts.access_token !== current.access_token || attempt >= 4) {
+              await this.#client.revokeToken(next).catch(() => {});
+              if (now && now.ts.access_token !== current.access_token) {
+                // Somebody wrote a newer grant (a new sign-in): it wins.
+                this.#schedule(key, now.ts);
+                return now.ts;
+              }
+              throw new GNAPClientError(`Tokens for ${key} were removed during rotation`, { code: 'no_tokens' });
+            }
+            entry = now; // only its lastUsedAt moved
+          }
+          this.#schedule(key, next);
           this.emit('rotated', key, next);
           return next;
         });
@@ -140,7 +200,14 @@ export class TokenManager extends Emitter {
   async delete(key, { revoke = false } = {}) {
     // Under the rotation lock: a rotation in flight finishes first, so it can't write its token back.
     const ts = await withLock(rotationLock(key), async () => {
-      const held = await this.get(key);
+      let held;
+      try {
+        held = await this.get(key);
+      } catch {
+        // Unreadable (a key provider that failed): removing the slot needs no key, so it is removed anyway;
+        // there is nothing to revoke with.
+        held = undefined;
+      }
       await this.#drop(key, 'removed');
       return held;
     });
@@ -165,7 +232,7 @@ export class TokenManager extends Emitter {
     if (!ts) throw new GNAPClientError(`No tokens cached for ${key}`, { code: 'no_tokens' });
     if (forceRefresh || ts.isExpired(this.#opts.refreshSkewSec)) {
       if (ts.canRotate()) {
-        ts = await this.rotate(key);
+        ts = await this.#rotate(key, ts);
       } else if (ts.isExpired()) {
         await this.#drop(key, 'expired');
         throw new GNAPClientError('Access token expired and cannot be rotated', { code: 'token_expired' });
@@ -216,9 +283,4 @@ export class TokenManager extends Emitter {
     timer.unref?.();
     this.#timers.set(key, timer);
   }
-}
-
-/** The lock one key's rotations and deletes share, across this origin's tabs. */
-function rotationLock(key) {
-  return `gnap-caep-client:rotate:${key}`;
 }

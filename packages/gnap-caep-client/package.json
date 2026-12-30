@@ -1,6 +1,6 @@
 {
   "name": "gnap-caep-client",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "In-browser GNAP (RFC 9635) client instance: HTTP-message-signature key proofs, redirect interaction, subject information for user sign-in, key-bound token caching and rotation, and a Shared Signals (SSF) / CAEP event receiver",
   "homepage": "https://rcbj.github.io/gnap-caep-js/",
   "repository": {
@@ -52,10 +52,10 @@
     "node": ">=24.22.1"
   },
   "dependencies": {
-    "@noble/curves": "^2.5.0",
-    "@noble/hashes": "^2.5.0",
-    "@noble/post-quantum": "^0.8.0",
-    "jose": "^6.2.19"
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1",
+    "@noble/post-quantum": "^0.8.1",
+    "jose": "^6.3.1"
   },
   "author": "Iya CyberSecurity Solutions, LLC",
   "publishConfig": {
@@ -63,6 +63,7 @@
     "provenance": true
   },
   "devDependencies": {
-    "typescript": "7.0.2"
+    "fake-indexeddb": "6.2.9",
+    "typescript": "7.1.2"
   }
 }

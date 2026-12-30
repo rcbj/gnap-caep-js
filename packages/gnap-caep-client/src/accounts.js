@@ -1,3 +1,5 @@
+import { CacheStore } from './cache.js';
+import { CAEP, RISC } from './caep/constants.js';
 import { subjectMatches } from './caep/subjects.js';
 import { GNAPClientError } from './errors.js';
 import { GrantSet } from './grant-set.js';
@@ -27,6 +29,7 @@ const PROFILE_CLAIMS = ['iss', 'sub', 'uid', 'account', 'name', 'given_name', 'f
  *           the AS, a security event or a refused rotation; see `endedReason`.
  * @property {string} [endedReason]
  * @property {number} addedAt
+ * @property {number} [signedInAt]  When the grant held now was written (milliseconds).
  * @property {number} lastUsedAt
  * @property {number} [changedAt]  When the status last left `signed-in`.
  */
@@ -58,7 +61,44 @@ const PROFILE_CLAIMS = ['iss', 'sub', 'uid', 'account', 'name', 'given_name', 'f
  * @property {AccountHook} [onLeave]  Runs before an account's grant is dropped by `signOut()` or `end()`
  *           (e.g. to delete its CAEP stream while its token still works).
  * @property {boolean} [broadcast]  Tell this origin's other tabs about changes (BroadcastChannel). Default true.
+ * @property {import('./cache.js').CacheKeyProvider} [cacheKeyProvider]  The keys a `store` of the application's
+ *           own is encrypted with. The library's stores bring a non-extractable key of their own, so this is
+ *           needed only for a store that is not one of them; without it such a store's entries stay
+ *           unencrypted and one warning says so.
+ * @property {number} [idleTimeout]       Milliseconds a grant may go unread before it is dropped. Default 24 h; 0 off.
+ * @property {number} [absoluteLifetime]  Milliseconds after sign-in a grant is dropped. Default 30 days; 0 off.
+ * @property {number} [retryClockSkewMs]  When a receiver re-applies an event from its retry list, it ends the
+ *           accounts signed in up to this long after the SET's `iat` as well (the transmitter's clock and
+ *           this browser's can differ; signing a fresh sign-in out once more is the safer error than missing
+ *           a revocation). Default 60000; 0 off.
  */
+
+/**
+ * The Shared Signals events `attachReceiver()` ends the accounts of BY DEFAULT: each says the grant, or the
+ * account itself, has ended. CAEP `session-revoked`; RISC `sessions-revoked`, `account-disabled`,
+ * `account-purged`, `credential-compromise`.
+ */
+export const DEFAULT_ENDING_EVENTS = Object.freeze([
+  CAEP.SESSION_REVOKED,
+  RISC.SESSIONS_REVOKED, RISC.ACCOUNT_DISABLED, RISC.ACCOUNT_PURGED, RISC.CREDENTIAL_COMPROMISE,
+]);
+
+/**
+ * Every event `attachReceiver()` can end accounts on: the defaults, and CAEP `credential-change` and
+ * `token-claims-change` and RISC `identifier-changed`, which end accounts only when named in `endOn`
+ * (they do not always mean the grant is gone, and an application may rotate or ask again instead).
+ */
+export const REVOKING_EVENTS = Object.freeze([
+  ...DEFAULT_ENDING_EVENTS, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE, RISC.IDENTIFIER_CHANGED,
+]);
+
+/** A hook that threw or rejected: the sign-out goes on. Fixed text, naming no account. */
+function hookFailed(name) {
+  console.warn(`[gnap-caep-client] AccountManager: an ${name} hook failed; carrying on`);
+}
+
+/** The capture of an event whose first failure could not read the account list. */
+const MISSING_CAPTURE = Symbol('missing capture');
 
 /**
  * Every person signed in through one GNAP client in this browser, with ONE active account per tab.
@@ -84,6 +124,7 @@ const PROFILE_CLAIMS = ['iss', 'sub', 'uid', 'account', 'name', 'given_name', 'f
 export class AccountManager extends Emitter {
   #client;
   #tokens;
+  /** @type {CacheStore} */
   #store;
   #tabStore;
   #storeKey;
@@ -92,6 +133,14 @@ export class AccountManager extends Emitter {
   #accounts = new Map();
   #active;
   #activating;
+  /**
+   * Per SET (`jti`): the grants an event could not read at its first failure here, with each one's sign-in
+   * marker. Only these may be removed, unread, when the receiver re-applies the event past its window.
+   * Bounded (oldest dropped). Kept per tab, in memory: a reload loses it, like the receiver's retry list.
+   * A SET still unacknowledged then comes again and is recorded afresh from the first listing read; one
+   * already refused is not re-applied in the reloaded tab (docs/token-cache.md).
+   */
+  #captured = new Map();
   #mutating;
   #channel;
 
@@ -101,21 +150,24 @@ export class AccountManager extends Emitter {
    */
   constructor(client, {
     store, tabStore, storeKey = 'accounts', refreshSkewSec = 60, maxAccounts = 10, rememberSignedOutDays = 30,
-    onActivate, onDeactivate, onLeave, broadcast = true,
+    onActivate, onDeactivate, onLeave, broadcast = true, cacheKeyProvider, idleTimeout, absoluteLifetime,
+    retryClockSkewMs = 60_000,
   } = {}) {
     super();
     this.#client = client;
     // Tokens at rest need a sender constraint. GNAP tokens are bound to the client key unless the AS issued
     // a bearer token, which `requireBoundTokens` (the default) refuses.
     const bound = client.config?.requireBoundTokens !== false;
-    this.#store = store ?? (bound && typeof indexedDB !== 'undefined' ? new IndexedDBTokenStore() : new MemoryTokenStore());
+    const backing = store ?? (bound && typeof indexedDB !== 'undefined' ? new IndexedDBTokenStore() : new MemoryTokenStore());
+    // One CacheStore for the account list and every grant: encrypted, with HMAC-named slots (cache.js).
+    this.#store = new CacheStore(backing, { cacheKeyProvider, idleTimeout, absoluteLifetime, namespace: `gnap-caep-client:${storeKey}` });
     if (store && !bound && !(store instanceof MemoryTokenStore)) {
       console.warn('[gnap-caep-client] AccountManager: bearer tokens may be kept in persistent browser storage. '
         + 'Any script in the page can read them and use them anywhere; keep requireBoundTokens on or use MemoryTokenStore.');
     }
     this.#tabStore = tabStore ?? (globalThis.sessionStorage ? new WebStorageTokenStore({ prefix: 'gnap-caep-client:tab:' }) : new MemoryTokenStore());
     this.#storeKey = storeKey;
-    this.#opts = { maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave };
+    this.#opts = { maxAccounts, rememberSignedOutDays, refreshSkewSec, onActivate, onDeactivate, onLeave, retryClockSkewMs };
     this.#tokens = new TokenManager(client, { store: this.#store, refreshSkewSec });
     this.#tokens.on('rotated', (key, ts) => { this.#onRotated(key, ts).catch(() => {}); });
     this.#tokens.on('expired', (key) => { this.end(key, 'Its access token could not be renewed.').catch(() => {}); });
@@ -131,6 +183,7 @@ export class AccountManager extends Emitter {
    * leaves the tab with no active account and is emitted as "activation_error".
    */
   async init() {
+    await this.#dropLegacy();
     const forgetBefore = Date.now() - this.#opts.rememberSignedOutDays * 86_400_000;
     await this.#mutate(() => {
       for (const a of [...this.#accounts.values()]) {
@@ -291,22 +344,37 @@ export class AccountManager extends Emitter {
     }
     const key = await accountKey(claims.iss, claims.sub);
     let added = false;
-    await this.#mutate(async () => {
-      let account = this.#accounts.get(key);
-      added = !account;
-      if (added) {
-        this.#makeRoom(grantSet);
-        account = /** @type {Account} */ ({ key, addedAt: Date.now() });
-        this.#accounts.set(key, account);
-      }
-      for (const c of PROFILE_CLAIMS) delete account[c];
-      Object.assign(account, pick(claims, PROFILE_CLAIMS), {
-        status: 'signed-in', lastUsedAt: Date.now(), sessions: grantSet.sessionIds(), grantId: grantSet.grant_id,
+    let grantWritten = false;
+    let previous;
+    try {
+      await this.#mutate(async () => {
+        let account = this.#accounts.get(key);
+        added = !account;
+        if (added) {
+          this.#makeRoom(grantSet);
+          account = /** @type {Account} */ ({ key, addedAt: Date.now() });
+          this.#accounts.set(key, account);
+        }
+        for (const c of PROFILE_CLAIMS) delete account[c];
+        Object.assign(account, pick(claims, PROFILE_CLAIMS), {
+          status: 'signed-in', lastUsedAt: Date.now(), signedInAt: Date.now(), sessions: grantSet.sessionIds(), grantId: grantSet.grant_id,
+        });
+        delete account.endedReason;
+        delete account.changedAt;
+        previous = await this.#store.snapshot(key);
+        await this.#tokens.set(key, grantSet, { schedule: false });
+        grantWritten = true;
       });
-      delete account.endedReason;
-      delete account.changedAt;
-      await this.#tokens.set(key, grantSet, { schedule: false });
-    });
+    } catch (err) {
+      // The grant was cached but the account list naming it could not be written: the new grant is
+      // undone (and revoked), and the entry the account had before — its earlier grant, or none — is put
+      // back, so the list and the grants still agree.
+      if (grantWritten) {
+        await this.#store.restore(key, previous).catch(() => {});
+        await this.#client.revokeGrant(grantSet).catch(() => {});
+      }
+      throw err;
+    }
     this.emit(added ? 'added' : 'updated', this.get(key));
     await this.#activate(key);
     return { account: /** @type {Account} */ (this.get(key)), grantSet, intent: context?.intent ?? 'sign-in', added };
@@ -342,11 +410,14 @@ export class AccountManager extends Emitter {
     this.#mustGet(key);
     if (this.#accounts.get(key).status === 'signed-in') {
       let ts = await this.#tokens.get(key);
+      const held = !!ts;
       if (ts?.isExpired(this.#opts.refreshSkewSec)) {
         ts = ts.canRotate() ? await this.#tokens.rotate(key) : (ts.isExpired() ? undefined : ts);
       }
       if (!ts) {
-        await this.#tokens.delete(key).catch(() => {});
+        // Deleted only when it was there and has expired: an entry this page cannot read (a key id it
+        // does not know yet) is left for the pages that can.
+        if (held) await this.#tokens.delete(key).catch(() => {});
         await this.#mutate(() => this.#setStatus(key, 'tokens-missing'));
       } else if (this.#opts.onActivate) {
         this.#activating = key;
@@ -375,7 +446,10 @@ export class AccountManager extends Emitter {
     this.#active = undefined;
     await this.#tabStore.delete(this.#tabKey());
     const a = this.get(key);
-    if (a) await Promise.resolve(this.#opts.onDeactivate?.(a)).catch(() => {});
+    // Through a promise, so a hook that throws synchronously is caught as well as one that rejects.
+    if (a && this.#opts.onDeactivate) {
+      await Promise.resolve().then(() => this.#opts.onDeactivate(a)).catch(() => hookFailed('onDeactivate'));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -424,10 +498,14 @@ export class AccountManager extends Emitter {
    * @returns {Promise<Account|undefined>}
    */
   async end(key, reason) {
+    return this.#end(key, reason);
+  }
+
+  async #end(key, reason, { tokensGone = false } = {}) {
     await this.#load();
     const a = this.#accounts.get(key);
     if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account } = await this.#leave(key, 'ended', { revoke: false, reason });
+    const { account } = await this.#leave(key, 'ended', { revoke: false, reason, tokensGone });
     if (this.#activating !== key) await this.#afterLeaving(key);
     this.emit('ended', account, reason);
     this.emit('change');
@@ -457,6 +535,133 @@ export class AccountManager extends Emitter {
     this.emit('change');
   }
 
+  /**
+   * Ends, through the shared cache (so every tab sees it), the accounts a Shared Signals event on
+   * `receiver` names, for each event in `endOn`. By default (`DEFAULT_ENDING_EVENTS`) that is CAEP
+   * `session-revoked` and RISC `sessions-revoked`, `account-disabled`, `account-purged` and
+   * `credential-compromise`; add CAEP `credential-change`, `token-claims-change` or RISC
+   * `identifier-changed` (or all of `REVOKING_EVENTS`) to end accounts on those too. A `session-revoked` naming a grant or token
+   * (`gnap-grant:` / `gnap-token:` in a complex subject's `session`) ends only the account holding it; every
+   * other event is about the person, and a complex subject is matched on its `user` alone; one
+   * naming only the person ends each of that person's accounts; a `session-revoked` about the authorization
+   * server's own sign-on session (a session this page never learns) ends the accounts of the `user` it
+   * names. An event naming nobody signed in here changes nothing.
+   *
+   * Nothing is attached unless this is called. The receiver's other handlers still run. Returns a function
+   * that detaches the handlers again.
+   * @param {import('./caep/ssf-receiver.js').SSFReceiver} receiver
+   * @param {{ endOn?: string[] }} [opts]  Default `DEFAULT_ENDING_EVENTS`.
+   * @returns {() => void}
+   */
+  attachReceiver(receiver, { endOn = DEFAULT_ENDING_EVENTS } = {}) {
+    const events = [...new Set(endOn)];
+    const handler = (evt) => this.revokeForEvent(evt);
+    for (const type of events) receiver.onEvent(type, handler);
+    return () => {
+      for (const type of events) receiver.off(type, handler);
+    };
+  }
+
+  /**
+   * Ends the accounts a security event names, as `attachReceiver()` does; for SETs received another way.
+   *
+   * Rejects when a removal cannot be made — the account list or a grant cannot be read with this page's
+   * keys, or the store fails — so a receiver does not acknowledge the SET and the transmitter sends it
+   * again. It goes on past an account it cannot end, ends every other one (each emits `ended`), and
+   * rejects once, at the end. Applying an event twice is harmless: an account already ended is left alone. An event the
+   * receiver re-applies from its retry list (`evt.reapplied`) ends only accounts signed in at or before
+   * the SET's `iat` plus `retryClockSkewMs`: a sign-in made later than that is not ended by it.
+   * @param {import('./caep/ssf-receiver.js').SecurityEvent} evt
+   * @returns {Promise<Account[]>} The accounts ended.
+   */
+  async revokeForEvent(evt) {
+    const jti = typeof evt?.jti === 'string' ? evt.jti : undefined;
+    try {
+      await this.#load();
+    } catch (err) {
+      // The account list could not be read: nothing was captured. Recorded as missing, so a later
+      // re-application captures from the first listing it can read rather than taking an empty one.
+      if (jti !== undefined && !(this.#captured.get(jti) instanceof Map)) this.#remember(jti, MISSING_CAPTURE);
+      throw err;
+    }
+    const live = (a) => a.status === 'signed-in' || a.status === 'tokens-missing';
+    const subject = evt?.subject;
+    // Only a session-revoked is about one session. Every other event is about the person, so a complex
+    // subject is matched on its user alone: the session it also names does not narrow it.
+    const about = subject && evt.type !== CAEP.SESSION_REVOKED && subject.format === 'complex' && subject.user ? subject.user : subject;
+    let targets = about ? this.accountsForSubject(about).filter(live) : [];
+    if (!targets.length && evt?.type === CAEP.SESSION_REVOKED && subject?.format === 'complex' && subject.user
+      && subject.session?.format === 'opaque' && !/^gnap-(grant|token):/.test(String(subject.session.id ?? ''))) {
+      targets = this.accountsForSubject(subject.user).filter(live);
+    }
+    if (evt?.reapplied && Number.isFinite(evt.iat)) {
+      const issued = evt.iat * 1000 + Math.max(0, Number(this.#opts.retryClockSkewMs) || 0);
+      // iat is in whole seconds: a sign-in in the same second as the event counts as at it.
+      const second = (ms) => Math.floor(ms / 1000) * 1000;
+      targets = targets.filter((a) => second(a.signedInAt ?? a.addedAt ?? 0) <= issued);
+    }
+    // Every account that can be ended is, even past one that cannot: the application hears of each one
+    // ended ('ended') as it is, and the event rejects once, at the end, so the receiver delivers it again.
+    // The redelivery finds only the accounts still live.
+    // A grant this page cannot read (a key it does not have, the key provider failing, an entry that
+    // does not open) is never removed on the event's first deliveries: the event fails, so the receiver
+    // delivers it again, and the grants that were unreadable are captured with their sign-in markers.
+    // When the receiver re-applies the event past its window (`evt.reapplied`), only a captured grant
+    // still carrying the same marker is removed, by compare-and-delete, without reading it; a grant a
+    // newer sign-in wrote, or one not captured, is kept.
+    // The capture is taken at the first delivery whose listing could be read: the first failure, or, if
+    // the list could not be read then (or nothing was recorded), the first listing read since. Until a
+    // capture exists, an unreadable grant fails the event, whatever the window, and is captured.
+    const record = jti !== undefined ? this.#captured.get(jti) : undefined;
+    const capture = jti !== undefined && !(record instanceof Map) ? new Map() : undefined;
+    const held = record instanceof Map ? record : undefined;
+    const ended = [];
+    let failure;
+    for (const a of targets) {
+      const reason = evt.reasonUser?.en ?? `Ended by a ${evt.name ?? 'security'} event.`;
+      try {
+        const grant = await this.#store.inspect(a.key);
+        if (grant.state === 'unreadable') {
+          if (!evt?.reapplied || capture) {
+            capture?.set(a.key, grant.marker);
+            failure ??= new GNAPClientError('A grant named by a security event cannot be read here; it is kept for now',
+              { code: 'cache_key_unavailable' });
+            continue;
+          }
+          // Not captured, though the listing was read at the capture: a newer sign-in. Kept, and no failure.
+          const marker = held?.get(a.key);
+          if (marker === undefined || marker !== grant.marker) continue;
+          const outcome = await this.#store.deleteIfMarker(a.key, marker);
+          if (outcome === 'changed') {
+            failure ??= new GNAPClientError('A grant named by a security event changed while it was being removed',
+              { code: 'cache_key_unavailable' });
+            continue;
+          }
+          if (outcome === 'kept') continue;
+          const after = await this.#end(a.key, reason, { tokensGone: true });
+          if (after) ended.push(after);
+          continue;
+        }
+        const after = await this.#end(a.key, reason);
+        if (after) ended.push(after);
+      } catch (err) {
+        failure ??= err;
+      }
+    }
+    // Recorded even when empty: the listing was read, so an unreadable grant not on it is a newer sign-in.
+    if (capture) this.#remember(jti, capture);
+    if (failure) throw failure;
+    if (jti !== undefined) this.#captured.delete(jti);
+    return ended;
+  }
+
+  /** Records an event's capture (or that it is missing), bounded: the oldest is dropped. */
+  #remember(jti, value) {
+    this.#captured.delete(jti);
+    this.#captured.set(jti, value);
+    if (this.#captured.size > 10_000) this.#captured.delete(this.#captured.keys().next().value);
+  }
+
   /** Cancels rotation timers and stops listening to other tabs (call on shutdown). */
   close() {
     this.#tokens.close();
@@ -469,20 +674,65 @@ export class AccountManager extends Emitter {
 
   #tabKey() { return `active:${this.#storeKey}`; }
 
+  /**
+   * An earlier version kept the account list in clear at the raw `storeKey`, and each grant in clear at
+   * the raw account key (`acct-…`). Those entries are never read again (the slots are HMAC-named now), so
+   * they are deleted, under the list's lock, the first time a page loads: the people they name sign in
+   * again. Every such grant goes, not only those the old list names: one whose account was dropped from
+   * the list (or whose list is gone) could be left behind by that version. A store that can list its keys
+   * (`keys()`, as the built-in stores can) is searched for them; one that cannot loses those it names.
+   */
+  async #dropLegacy() {
+    const backing = this.#store.backing;
+    const isLegacyList = (v) => !!v && typeof v === 'object' && !('v' in v) && Array.isArray(v.accounts);
+    const isLegacyGrant = (v) => !!v && typeof v === 'object' && !('v' in v);
+    const accountKey = (k) => typeof k === 'string' && /^acct-[A-Za-z0-9_-]+$/.test(k);
+    const candidates = async () => {
+      const list = await backing.get(this.#storeKey);
+      const named = isLegacyList(list) ? list.accounts.map((a) => a?.key) : [];
+      const listed = typeof backing.keys === 'function' ? await backing.keys() : [];
+      return { list: isLegacyList(list), keys: [...new Set([...named, ...listed])].filter(accountKey) };
+    };
+    const first = await candidates();
+    if (!first.list && !first.keys.length) return;
+    await withLock(`gnap-caep-client:${this.#storeKey}`, async () => {
+      const now = await candidates();
+      for (const k of now.keys) {
+        if (isLegacyGrant(await backing.get(k))) await backing.delete(k);
+      }
+      if (now.list) await backing.delete(this.#storeKey);
+    });
+  }
+
   #mustGet(key) {
     const a = this.#accounts.get(key);
     if (!a) throw new GNAPClientError(`No account ${key}`, { code: 'no_account' });
     return a;
   }
 
-  async #leave(key, status, { revoke, reason }) {
+  /**
+   * Removes an account's grant, then records its new status. A grant that cannot be removed (the store
+   * fails) is thrown, never swallowed: the account is not shown as signed out or ended while its grant is
+   * still cached.
+   */
+  async #leave(key, status, { revoke, reason, tokensGone = false }) {
     await this.#load();
     const a = this.#mustGet(key);
-    const cached = await this.#tokens.get(key);
-    if (cached && this.#opts.onLeave) {
-      await Promise.resolve(this.#opts.onLeave(this.get(key), { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) })).catch(() => {});
+    let cached;
+    try {
+      cached = await this.#tokens.get(key);
+    } catch {
+      // Unreadable with this page's keys: there is no grant to hand onLeave, and it is removed all the same.
+      cached = undefined;
     }
-    await this.#tokens.delete(key, { revoke }).catch(() => {});
+    if (cached && this.#opts.onLeave) {
+      const account = this.get(key);
+      await Promise.resolve()
+        .then(() => this.#opts.onLeave(account, { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) }))
+        .catch(() => hookFailed('onLeave'));
+    }
+    // tokensGone: the grant was already removed, by marker, and a sign-in since may have written a new one.
+    if (!tokensGone) await this.#tokens.delete(key, { revoke });
     await this.#mutate(() => {
       this.#setStatus(key, status);
       const x = this.#accounts.get(key);
@@ -551,7 +801,9 @@ export class AccountManager extends Emitter {
   }
 
   async #read() {
-    const saved = await this.#store.get(this.#storeKey);
+    // Strict: a list this page cannot read (a key id it does not have) is an error, never an empty list —
+    // read as empty, the next write would replace every account with none.
+    const saved = await this.#store.get(this.#storeKey, { lifetimes: false, strict: true });
     this.#accounts = new Map((saved?.accounts ?? []).map((a) => [a.key, a]));
   }
 
