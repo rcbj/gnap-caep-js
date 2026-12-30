@@ -136,7 +136,9 @@ export class AccountManager extends Emitter {
   /**
    * Per SET (`jti`): the grants an event could not read at its first failure here, with each one's sign-in
    * marker. Only these may be removed, unread, when the receiver re-applies the event past its window.
-   * Bounded (oldest dropped).
+   * Bounded (oldest dropped). Kept per tab, in memory: a reload loses it, like the receiver's retry list.
+   * A SET still unacknowledged then comes again and is recorded afresh from the first listing read; one
+   * already refused is not re-applied in the reloaded tab (docs/token-cache.md).
    */
   #captured = new Map();
   #mutating;
