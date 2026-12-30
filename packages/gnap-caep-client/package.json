@@ -63,6 +63,7 @@
     "provenance": true
   },
   "devDependencies": {
+    "fake-indexeddb": "6.2.9",
     "typescript": "7.0.2"
   }
 }

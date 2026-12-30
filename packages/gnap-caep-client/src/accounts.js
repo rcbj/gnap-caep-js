@@ -97,6 +97,9 @@ function hookFailed(name) {
   console.warn(`[gnap-caep-client] AccountManager: an ${name} hook failed; carrying on`);
 }
 
+/** The capture of an event whose first failure could not read the account list. */
+const MISSING_CAPTURE = Symbol('missing capture');
+
 /**
  * Every person signed in through one GNAP client in this browser, with ONE active account per tab.
  *
@@ -570,7 +573,15 @@ export class AccountManager extends Emitter {
    * @returns {Promise<Account[]>} The accounts ended.
    */
   async revokeForEvent(evt) {
-    await this.#load();
+    const jti = typeof evt?.jti === 'string' ? evt.jti : undefined;
+    try {
+      await this.#load();
+    } catch (err) {
+      // The account list could not be read: nothing was captured. Recorded as missing, so a later
+      // re-application captures from the first listing it can read rather than taking an empty one.
+      if (jti !== undefined && !(this.#captured.get(jti) instanceof Map)) this.#remember(jti, MISSING_CAPTURE);
+      throw err;
+    }
     const live = (a) => a.status === 'signed-in' || a.status === 'tokens-missing';
     const subject = evt?.subject;
     // Only a session-revoked is about one session. Every other event is about the person, so a complex
@@ -596,10 +607,12 @@ export class AccountManager extends Emitter {
     // When the receiver re-applies the event past its window (`evt.reapplied`), only a captured grant
     // still carrying the same marker is removed, by compare-and-delete, without reading it; a grant a
     // newer sign-in wrote, or one not captured, is kept.
-    const jti = typeof evt?.jti === 'string' ? evt.jti : undefined;
-    const first = jti !== undefined && !evt?.reapplied && !this.#captured.has(jti);
-    const capture = first ? new Map() : undefined;
-    const held = jti !== undefined ? this.#captured.get(jti) : undefined;
+    // The capture is taken at the first delivery whose listing could be read: the first failure, or, if
+    // the list could not be read then (or nothing was recorded), the first listing read since. Until a
+    // capture exists, an unreadable grant fails the event, whatever the window, and is captured.
+    const record = jti !== undefined ? this.#captured.get(jti) : undefined;
+    const capture = jti !== undefined && !(record instanceof Map) ? new Map() : undefined;
+    const held = record instanceof Map ? record : undefined;
     const ended = [];
     let failure;
     for (const a of targets) {
@@ -607,12 +620,13 @@ export class AccountManager extends Emitter {
       try {
         const grant = await this.#store.inspect(a.key);
         if (grant.state === 'unreadable') {
-          if (!evt?.reapplied) {
+          if (!evt?.reapplied || capture) {
             capture?.set(a.key, grant.marker);
             failure ??= new GNAPClientError('A grant named by a security event cannot be read here; it is kept for now',
               { code: 'cache_key_unavailable' });
             continue;
           }
+          // Not captured, though the listing was read at the capture: a newer sign-in. Kept, and no failure.
           const marker = held?.get(a.key);
           if (marker === undefined || marker !== grant.marker) continue;
           const outcome = await this.#store.deleteIfMarker(a.key, marker);
@@ -632,13 +646,18 @@ export class AccountManager extends Emitter {
         failure ??= err;
       }
     }
-    if (capture?.size) {
-      this.#captured.set(jti, capture);
-      if (this.#captured.size > 10_000) this.#captured.delete(this.#captured.keys().next().value);
-    }
+    // Recorded even when empty: the listing was read, so an unreadable grant not on it is a newer sign-in.
+    if (capture) this.#remember(jti, capture);
     if (failure) throw failure;
-    if (evt?.reapplied && jti !== undefined) this.#captured.delete(jti);
+    if (jti !== undefined) this.#captured.delete(jti);
     return ended;
+  }
+
+  /** Records an event's capture (or that it is missing), bounded: the oldest is dropped. */
+  #remember(jti, value) {
+    this.#captured.delete(jti);
+    this.#captured.set(jti, value);
+    if (this.#captured.size > 10_000) this.#captured.delete(this.#captured.keys().next().value);
   }
 
   /** Cancels rotation timers and stops listening to other tabs (call on shutdown). */

@@ -3,6 +3,7 @@
 // Signals, and redaction.
 import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
+import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   AccountManager, CacheStore, CAEP, clearDiscoveryCache, GNAPClient, GNAPClientError, GNAPError, GrantSet,
@@ -790,6 +791,97 @@ describe('review fixes', () => {
     return { m, alice, bob, backing, slotOf, foreign, both, event };
   };
   const nextGen = (raw) => ({ ...raw, version: raw.version.replace(/\.(\d+)$/, (_, n) => `.${Number(n) + 1}`) });
+
+  it('uncaptured, past the bound: with the listing read at the first failure (even with nothing captured), a newer unreadable grant is kept and the event settles', async () => {
+    const w = await stubWorld();
+    try {
+      const inner = new MemoryTokenStore();
+      let failDelete = false;
+      const store = {
+        get: (k) => inner.get(k), set: (k, v) => inner.set(k, v),
+        delete: (k) => {
+          if (failDelete) throw new Error('store unavailable');
+          inner.delete(k);
+        },
+        compareAndSet: (k, e, v) => inner.compareAndSet(k, e, v),
+        compareAndDelete: (k, e) => inner.compareAndDelete(k, e),
+        defaultCacheKeyProvider: inner.defaultCacheKeyProvider,
+      };
+      const m = await (await w.manager(store)).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      const slots = new CacheStore(inner, { namespace: 'gnap-caep-client:accounts' });
+      const both = { format: 'aliases', identifiers: [Subject.issSub(alice.iss, 'alice'), Subject.issSub(bob.iss, 'bob')] };
+      const event = (extra = {}) => ({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject: both, jti: 'a1', iat: Math.floor(Date.now() / 1000) + 5, ...extra });
+      failDelete = true;
+      await assert.rejects(m.revokeForEvent(event()), /store unavailable/); // read fine, nothing unreadable: an empty capture
+      failDelete = false;
+      const slot = await slots.slot(bob.key);
+      inner.set(slot, { ...inner.get(slot), version: 'NEWSIGNINxxxxxxx.1', kid: 'a-key-this-page-does-not-have' });
+      const ended = await m.revokeForEvent(event({ reapplied: true }));
+      assert.deepEqual(ended.map((a) => a.sub), ['alice'], 'settles: the readable one ended');
+      assert.ok(inner.get(slot), 'the newer unreadable grant is kept');
+    } finally {
+      w.close();
+    }
+  });
+
+  it('uncaptured, past the bound: an account list unreadable at the first failure keeps the event pending until a listing is read, which becomes the capture', async () => {
+    const w = await stubWorld();
+    try {
+      const backing = new MemoryTokenStore();
+      const m = await (await w.manager(backing)).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      const slots = new CacheStore(backing, { namespace: 'gnap-caep-client:accounts' });
+      const foreign = async (slot) => backing.set(slot, { ...backing.get(slot), kid: 'a-key-this-page-does-not-have' });
+      const listSlot = await slots.slot('accounts');
+      const bobSlot = await slots.slot(bob.key);
+      await foreign(bobSlot);
+      const list = backing.get(listSlot);
+      await foreign(listSlot);
+      const ids = [Subject.issSub(alice.iss, 'alice'), Subject.issSub(bob.iss, 'bob'), Subject.issSub(alice.iss, 'carol')];
+      const event = (extra = {}) => ({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject: { format: 'aliases', identifiers: ids },
+        jti: 'b1', iat: Math.floor(Date.now() / 1000) + 30, ...extra });
+      await assert.rejects(m.revokeForEvent(event()), /key this page does not have/);
+      await assert.rejects(m.revokeForEvent(event({ reapplied: true })), /key this page does not have/, 'pending while the list is unreadable');
+      backing.set(listSlot, list);
+      await assert.rejects(m.revokeForEvent(event({ reapplied: true })), /cannot be read/, 'the first readable listing: captured, still pending');
+      assert.ok(backing.get(bobSlot), 'not deleted by the listing that captured it');
+      const carol = await w.add(m, 'carol'); // after that listing
+      const carolSlot = await slots.slot(carol.key);
+      await foreign(carolSlot);
+      const ended = await m.revokeForEvent(event({ reapplied: true }));
+      assert.deepEqual(ended.map((a) => a.sub), ['bob'], 'the captured grant is removed by its marker');
+      assert.equal(backing.get(bobSlot), undefined);
+      assert.ok(backing.get(carolSlot), 'one created after the listing is kept');
+    } finally {
+      w.close();
+    }
+  });
+
+  it('IndexedDBTokenStore compare-and-delete: at the version, at a stale one, and a row of an earlier format', async () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    Object.defineProperty(globalThis, 'indexedDB', { value: new IDBFactory(), configurable: true, writable: true });
+    try {
+      const store = new IndexedDBTokenStore({ database: 'cad' });
+      await store.set('k', { v: 1, version: 'AAAAAAAAAAAAAAAA.2' });
+      assert.equal(await store.compareAndDelete('k', 'AAAAAAAAAAAAAAAA.1'), false, 'a stale version');
+      assert.deepEqual(await store.get('k'), { v: 1, version: 'AAAAAAAAAAAAAAAA.2' }, 'kept');
+      assert.equal(await store.compareAndDelete('k', 'AAAAAAAAAAAAAAAA.2'), true, 'at the version');
+      assert.equal(await store.get('k'), undefined, 'removed');
+      assert.equal(await store.compareAndDelete('none', undefined), false, 'nothing held: nothing deleted');
+      // An earlier format: no version. Deleted only when "no version" is expected (docs/token-cache.md).
+      await store.set('old', { access_token: 'x' });
+      assert.equal(await store.compareAndDelete('old', 'AAAAAAAAAAAAAAAA.1'), false);
+      assert.ok(await store.get('old'));
+      assert.equal(await store.compareAndDelete('old', undefined), true);
+      assert.equal(await store.get('old'), undefined);
+    } finally {
+      if (saved) Object.defineProperty(globalThis, 'indexedDB', saved);
+      else delete globalThis.indexedDB;
+    }
+  });
 
   it('compare-and-delete in the stores, and a row of an earlier format identified by its content', async () => {
     for (const store of [new MemoryTokenStore(), new WebStorageTokenStore({ storage: fakeStorage() })]) {
