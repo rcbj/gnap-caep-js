@@ -113,6 +113,11 @@ export const REVOKING_EVENTS = Object.freeze([
  * "forgotten" (account), "activation_error" (account, error), and "change" after any of them, including
  * changes made in another tab.
  */
+/** A hook that threw or rejected: the sign-out goes on. Fixed text, naming no account. */
+function hookFailed(name) {
+  console.warn(`[gnap-caep-client] AccountManager: an ${name} hook failed; carrying on`);
+}
+
 export class AccountManager extends Emitter {
   #client;
   #tokens;
@@ -430,7 +435,10 @@ export class AccountManager extends Emitter {
     this.#active = undefined;
     await this.#tabStore.delete(this.#tabKey());
     const a = this.get(key);
-    if (a) await Promise.resolve(this.#opts.onDeactivate?.(a)).catch(() => {});
+    // Through a promise, so a hook that throws synchronously is caught as well as one that rejects.
+    if (a && this.#opts.onDeactivate) {
+      await Promise.resolve().then(() => this.#opts.onDeactivate(a)).catch(() => hookFailed('onDeactivate'));
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -655,7 +663,10 @@ export class AccountManager extends Emitter {
       cached = undefined;
     }
     if (cached && this.#opts.onLeave) {
-      await Promise.resolve(this.#opts.onLeave(this.get(key), { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) })).catch(() => {});
+      const account = this.get(key);
+      await Promise.resolve()
+        .then(() => this.#opts.onLeave(account, { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) }))
+        .catch(() => hookFailed('onLeave'));
     }
     await this.#tokens.delete(key, { revoke });
     await this.#mutate(() => {

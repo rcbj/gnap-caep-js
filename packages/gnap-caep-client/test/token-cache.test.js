@@ -1134,6 +1134,34 @@ describe('review fixes', () => {
     }
   });
 
+  it('an onLeave or onDeactivate hook that throws synchronously does not stop a sign-out', async () => {
+    const w = await stubWorld();
+    try {
+      const boom = () => {
+        throw new Error('hook bug');
+      };
+      const m = await (await w.manager(new MemoryTokenStore(), { onLeave: boom, onDeactivate: boom })).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      await m.activate(alice.key);
+      const warned = [];
+      const warn = console.warn;
+      console.warn = (msg) => warned.push(String(msg));
+      try {
+        await m.signOut(alice.key, { revoke: false });
+        await m.end(bob.key, 'ended');
+      } finally {
+        console.warn = warn;
+      }
+      assert.equal(m.get(alice.key).status, 'signed-out');
+      assert.equal(m.get(bob.key).status, 'ended');
+      assert.ok(warned.some((x) => /hook failed/.test(x)), 'and the failure is logged');
+      assert.ok(warned.every((x) => !/alice|bob|hook bug/.test(x)), 'with no identifier in it');
+    } finally {
+      w.close();
+    }
+  });
+
   it('S5: an account list under a key id this page does not know is never read as empty, nor rewritten', async () => {
     const w = await stubWorld();
     try {
