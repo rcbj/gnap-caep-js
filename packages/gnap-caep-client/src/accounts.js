@@ -1,6 +1,6 @@
 import { CacheStore } from './cache.js';
 import { CAEP, RISC } from './caep/constants.js';
-import { Subject, subjectMatches } from './caep/subjects.js';
+import { subjectMatches } from './caep/subjects.js';
 import { GNAPClientError } from './errors.js';
 import { GrantSet } from './grant-set.js';
 import { IndexedDBTokenStore, MemoryTokenStore, WebStorageTokenStore } from './stores.js';
@@ -574,12 +574,6 @@ export class AccountManager extends Emitter {
     if (!targets.length && evt?.type === CAEP.SESSION_REVOKED && subject?.format === 'complex' && subject.user
       && subject.session?.format === 'opaque' && !/^gnap-(grant|token):/.test(String(subject.session.id ?? ''))) {
       targets = this.accountsForSubject(subject.user).filter(live);
-    }
-    // A bare opaque id that is nobody's subject may name a session instead (a grant or a token): the
-    // account holding it is ended, with every session it has, for any event. One that names no session
-    // held here ends nothing.
-    if (!targets.length && subject?.format === 'opaque') {
-      targets = this.accountsForSubject(Subject.complex({ session: subject })).filter(live);
     }
     if (evt?.reapplied && Number.isFinite(evt.iat)) {
       const issued = evt.iat * 1000 + Math.max(0, Number(this.#opts.retryClockSkewMs) || 0);

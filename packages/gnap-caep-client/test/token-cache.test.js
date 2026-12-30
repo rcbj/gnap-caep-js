@@ -749,23 +749,24 @@ describe('review fixes', () => {
     }
   });
 
-  it('an event whose subject is only a session id ends the account holding it, with every session it has', async () => {
+  it('an event whose subject names only a session ends the account holding it; a bare opaque id is a subject identifier only', async () => {
     const w = await stubWorld();
     try {
       const m = await (await w.manager(new MemoryTokenStore())).init();
       const alice = await w.add(m, 'alice');
       const bob = await w.add(m, 'bob');
-      const ask = async (type, name, subject) => (await m.revokeForEvent({ type, name, subject, jti: `${name}-${Math.random()}` })).map((a) => a.sub);
+      const ask = async (subject) => (await m.revokeForEvent({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject, jti: `j-${Math.random()}` }))
+        .map((a) => a.sub);
       const [s, t] = m.get(alice.key).sessions;
       assert.ok(s && t, 'alice holds two sessions: her grant and its token');
-      assert.deepEqual(await ask(RISC.ACCOUNT_DISABLED, 'account-disabled', Subject.opaque(s)), ['alice'], 'account-wide, a bare session id');
-      assert.equal(m.get(alice.key).status, 'ended', 'her account, with both sessions, ends');
-      assert.equal(m.get(bob.key).status, 'signed-in');
-      await w.add(m, 'alice');
-      assert.deepEqual(await ask(RISC.ACCOUNT_DISABLED, 'account-disabled', Subject.opaque('a-session-nobody-holds')), [], 'no owner here: nothing');
+      assert.deepEqual(await ask(Subject.opaque(s)), [], 'a bare opaque id equal to a session id ends nothing');
       assert.equal(m.get(alice.key).status, 'signed-in');
-      assert.deepEqual(await ask(CAEP.SESSION_REVOKED, 'session-revoked', Subject.opaque(m.get(alice.key).sessions[1])), ['alice'],
-        'session-revoked, a bare session id');
+      assert.deepEqual(await ask(Subject.complex({ session: Subject.opaque('a-session-nobody-holds') })), [], 'an unknown session ends nothing');
+      assert.deepEqual(await ask(Subject.complex({ session: Subject.opaque(s) })), ['alice'], 'a complex subject naming only her session ends her account');
+      assert.equal(m.get(alice.key).status, 'ended', 'with every session it has');
+      assert.equal(m.get(bob.key).status, 'signed-in', 'and nobody else');
+      await w.add(m, 'alice');
+      assert.deepEqual(await ask(Subject.opaque(alice.sub)), ['alice'], 'a bare opaque id equal to her sub ends her account');
       assert.equal(m.get(bob.key).status, 'signed-in');
     } finally {
       w.close();
