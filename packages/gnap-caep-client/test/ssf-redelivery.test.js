@@ -121,4 +121,49 @@ describe('bounded redelivery of a SET whose handlers fail', () => {
     assert.equal(calls, 6, 'and not again');
     await r.stop();
   });
+
+  it('a SET whose first failure was evicted from the bounded map is past its window, not given a new one', async () => {
+    const c = { t: 1_000_000_000_000 };
+    const { r, stream, errors, queue } = await receiver({ now: () => c.t, retryWindowMs: 15 * MIN, jtiCacheSize: 1 });
+    r.onSessionRevoked(() => {
+      throw new Error('down');
+    });
+    await queue('A');
+    await r.poll(); // A fails: its first failure recorded
+    stream.queue.delete('A');
+    await queue('B');
+    await r.poll(); // B fails, and evicts A's first failure
+    stream.queue.delete('B');
+    c.t += MIN; // well inside any window
+    await queue('A');
+    await r.poll(); // A again: refused and retry-listed at once
+    await r.poll();
+    assert.ok(stream.errs?.A, 'A is refused without a new window');
+    assert.equal(stream.errs?.B, undefined, 'B, still in its window, is not');
+    assert.equal(errors.filter((e) => e.code === 'handler_deferred').length, 1);
+    await r.stop();
+  });
+
+  it('re-applies the retry list within a budget per call, from a rotating cursor, and says so once', async () => {
+    const c = { t: 1_000_000_000_000 };
+    const { r, errors, queue } = await receiver({ now: () => c.t, retryWindowMs: MIN, retryBudget: 3 });
+    let fail = true;
+    const tried = [];
+    r.onSessionRevoked((evt) => {
+      if (!fail) tried.push(evt.jti);
+      if (fail) throw new Error('down');
+    });
+    for (const j of ['a', 'b', 'c', 'd', 'e']) await queue(j);
+    await r.poll();
+    c.t += 2 * MIN;
+    await r.poll(); // all five past the window: on the retry list
+    fail = false;
+    await r.poll();
+    assert.equal(tried.length, 3, 'one call tries exactly the budget');
+    await r.poll();
+    assert.equal(tried.length, 5, 'the next call starts after them');
+    assert.equal(new Set(tried).size, 5);
+    assert.equal(errors.filter((e) => e.code === 'retry_budget_exhausted').length, 1, 'logged once');
+    await r.stop();
+  });
 });

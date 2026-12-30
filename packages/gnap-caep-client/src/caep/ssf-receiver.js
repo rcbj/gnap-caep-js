@@ -137,6 +137,12 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  *           yet in the JWKS) is never reported as an error: it is left for redelivery until it can.
  * @property {number} [retryListSize] The most SETs the retry list holds. Default 10000; when it is full the
  *           oldest is dropped and `onError` gets `retry_list_full`.
+ * @property {number} [retryBudget] The most retry-list entries one poll or `receiveSet()` re-applies. Default
+ *           100; the rest wait for the next call, which starts after them (`onError` gets
+ *           `retry_budget_exhausted` once).
+ * @property {number} [retryBudgetMs] The most time one call spends re-applying the retry list. Default 2000.
+ *           A SET whose first failure has been pushed out of the bounded record of first failures
+ *           (`jtiCacheSize`) counts as past its window when it fails again.
  * @property {() => number} [now] The clock the retry window is measured with (milliseconds). Default `Date.now`.
  * @property {number} [maxDeliveryAttempts] No longer used: a SET whose handlers throw is never acknowledged
  *           after a number of deliveries (see `retryWindowMs`). Accepted and ignored.
@@ -204,6 +210,10 @@ export class SSFReceiver {
   #pendingErrs = {};
   /** jti -> when its handlers first failed (`now()`); bounded like the jti cache. */
   #firstFailure = new Map();
+  /** jtis whose first failure was evicted from #firstFailure: past their window, not given a new one. */
+  #evicted = new Set();
+  /** A retry pass has run out of its budget since the list was last cleared (logged once). */
+  #budgetLogged = false;
   /** SETs past their window whose failed handlers are re-run: `{ evt, iat, handlers }`, oldest first. */
   #retryList = [];
   /** The re-application of the retry list in progress, so a poll and receiveSet() do not run it twice. */
@@ -223,6 +233,8 @@ export class SSFReceiver {
       maxSetAgeSec: 0,
       retryWindowMs: 900_000,
       retryListSize: 10_000,
+      retryBudget: 100,
+      retryBudgetMs: 2000,
       now: Date.now,
       allowInsecureRequests: false,
       requireTyp: true,
@@ -598,7 +610,10 @@ export class SSFReceiver {
     const events = await this.validateSet(token);
     const failed = await this.#dispatchAll(events);
     if (!failed.length) {
-      for (const evt of events) this.#firstFailure.delete(evt.jti);
+      for (const evt of events) {
+        this.#firstFailure.delete(evt.jti);
+        this.#evicted.delete(evt.jti);
+      }
       return events;
     }
     const jti = events[0].jti;
@@ -817,6 +832,7 @@ export class SSFReceiver {
       return;
     }
     this.#firstFailure.delete(jti);
+    this.#evicted.delete(jti);
     // Once: two overlapping polls (a pollNow() beside the loop) can both receive a SET before either acks it.
     if (!this.#pendingAcks.includes(jti)) this.#pendingAcks.push(jti);
   }
@@ -826,9 +842,16 @@ export class SSFReceiver {
     const now = this.#cfg.now();
     let first = this.#firstFailure.get(jti);
     if (first === undefined) {
+      // Its first failure was pushed out of the bounded map: it is past its window, not new.
+      if (this.#evicted.delete(jti)) return false;
       first = now;
       this.#firstFailure.set(jti, first);
-      if (this.#firstFailure.size > this.#cfg.jtiCacheSize) this.#firstFailure.delete(this.#firstFailure.keys().next().value);
+      if (this.#firstFailure.size > this.#cfg.jtiCacheSize) {
+        const oldest = this.#firstFailure.keys().next().value;
+        this.#firstFailure.delete(oldest);
+        this.#evicted.add(oldest);
+        if (this.#evicted.size > this.#cfg.jtiCacheSize) this.#evicted.delete(this.#evicted.keys().next().value);
+      }
     }
     return now - first < this.#cfg.retryWindowMs;
   }
@@ -863,7 +886,23 @@ export class SSFReceiver {
       // #retrying is set, or it would never be cleared.
       await Promise.resolve();
       try {
-        for (const item of [...this.#retryList]) {
+        // A budget per call (retryBudget entries or retryBudgetMs, whichever comes first), from a rotating
+        // cursor: each entry tried goes to the back if it still fails, so a long list is worked through
+        // over several calls rather than holding one up.
+        const started = this.#cfg.now();
+        let tried = 0;
+        const pass = this.#retryList.length;
+        while (tried < pass && this.#retryList.length) {
+          if (tried >= this.#cfg.retryBudget || this.#cfg.now() - started >= this.#cfg.retryBudgetMs) {
+            if (!this.#budgetLogged) {
+              this.#budgetLogged = true;
+              this.#emitError(new SSFError('Re-applying the retry list ran out of its budget; the rest waits for the next call',
+                { code: 'retry_budget_exhausted' }), { phase: 'handler' });
+            }
+            break;
+          }
+          const item = this.#retryList.shift();
+          tried += 1;
           const still = [];
           for (const h of item.handlers) {
             try {
@@ -875,11 +914,10 @@ export class SSFReceiver {
           }
           if (still.length) {
             item.handlers = still;
-          } else {
-            const at = this.#retryList.indexOf(item);
-            if (at >= 0) this.#retryList.splice(at, 1);
+            this.#retryList.push(item);
           }
         }
+        if (!this.#retryList.length) this.#budgetLogged = false;
       } finally {
         if (this.#retrying === run) this.#retrying = undefined;
       }
