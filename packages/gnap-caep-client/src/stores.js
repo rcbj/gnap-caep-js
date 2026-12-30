@@ -55,6 +55,18 @@ export class MemoryTokenStore {
   }
 
   /**
+   * Deletes the value at key only if one is held and it is at `expectedVersion`. Synchronous, so atomic.
+   * @param {string} key @param {string|undefined} expectedVersion
+   * @returns {boolean}
+   */
+  compareAndDelete(key, expectedVersion) {
+    const held = this.#map.get(key);
+    if (held === undefined || versionOf(held) !== expectedVersion) return false;
+    this.#map.delete(key);
+    return true;
+  }
+
+  /**
    * The key this store's cache entries are encrypted with: generated for this store, non-extractable,
    * in memory only. Every TokenManager and AccountManager over this store shares it.
    * @returns {RandomCacheKeyProvider}
@@ -121,6 +133,24 @@ export class WebStorageTokenStore {
     }
     if (versionOf(held) !== expectedVersion) return false;
     this.set(key, value);
+    return true;
+  }
+
+  /**
+   * Deletes the value at key only if one is held and it is at `expectedVersion` (atomic within a tab,
+   * like `compareAndSet`).
+   * @param {string} key @param {string|undefined} expectedVersion
+   * @returns {boolean}
+   */
+  compareAndDelete(key, expectedVersion) {
+    let held;
+    try {
+      held = this.get(key);
+    } catch {
+      held = undefined;
+    }
+    if (held === undefined || versionOf(held) !== expectedVersion) return false;
+    this.delete(key);
     return true;
   }
 
@@ -200,6 +230,34 @@ export class IndexedDBTokenStore {
         get.onsuccess = () => {
           if (versionOf(get.result) !== expectedVersion) return;
           store.put(value, key);
+          done = true;
+        };
+        tx.oncomplete = () => resolve(done);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * Deletes the value at key only if one is held and it is at `expectedVersion`, in one readwrite
+   * transaction.
+   * @param {string} key @param {string|undefined} expectedVersion
+   * @returns {Promise<boolean>}
+   */
+  async compareAndDelete(key, expectedVersion) {
+    const db = await this.#open();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('tokens', 'readwrite');
+        const store = tx.objectStore('tokens');
+        let done = false;
+        const get = store.get(key);
+        get.onsuccess = () => {
+          if (get.result === undefined || versionOf(get.result) !== expectedVersion) return;
+          store.delete(key);
           done = true;
         };
         tx.oncomplete = () => resolve(done);

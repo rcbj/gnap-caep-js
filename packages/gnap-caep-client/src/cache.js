@@ -531,6 +531,58 @@ export class CacheStore {
     else await this.#store.set(slot, raw);
   }
 
+  /**
+   * What is held for an id, without deleting anything and without needing to read it: `none`, `readable`
+   * (with the entry), or `unreadable` (a key this page does not have, a provider failure, an entry that
+   * fails authentication or is malformed). `marker` is the entry's sign-in generation, from its clear
+   * `version`: set when a sign-in writes the entry and kept by every later write to it (a touch, a
+   * rotation, a re-seal under another key). A row with no valid `version` (an earlier format) has none:
+   * its marker is its exact content. @internal
+   * @param {string} id
+   * @returns {Promise<{ state: 'none'|'readable'|'unreadable', marker?: string, entry?: any }>}
+   */
+  async inspect(id) {
+    const slot = await this.slot(id);
+    const raw = await this.#store.get(slot);
+    if (raw === undefined || raw === null) return { state: 'none' };
+    const marker = markerOf(raw);
+    let opened;
+    try {
+      opened = await this.#open(slot, raw);
+    } catch {
+      // The provider failed: unreadable now, and kept.
+      return { state: 'unreadable', marker };
+    }
+    if (opened === MISS || !opened) return { state: 'unreadable', marker };
+    return { state: 'readable', marker, entry: opened };
+  }
+
+  /**
+   * Deletes an id's entry only if it still carries `marker`, by compare-and-delete on the version held:
+   * `deleted`, `kept` (none there, or a newer sign-in's), or `changed` (written between the read and
+   * the delete; nothing deleted). @internal
+   * @param {string} id
+   * @param {string} marker
+   * @returns {Promise<'deleted'|'kept'|'changed'>}
+   */
+  async deleteIfMarker(id, marker) {
+    const slot = await this.slot(id);
+    const raw = await this.#store.get(slot);
+    if (raw === undefined || raw === null || markerOf(raw) !== marker) return 'kept';
+    return (await this.#casDelete(slot, raw)) ? 'deleted' : 'changed';
+  }
+
+  async #casDelete(slot, raw) {
+    const store = /** @type {any} */ (this.#store);
+    const version = raw?.version;
+    if (typeof store.compareAndDelete === 'function') return !!(await store.compareAndDelete(slot, version));
+    // A store without compareAndDelete: get, check, delete. Not atomic across processes.
+    const held = await store.get(slot);
+    if (held === undefined || held === null || held?.version !== version || markerOf(held) !== markerOf(raw)) return false;
+    await store.delete(slot);
+    return true;
+  }
+
   /** @param {string} id */
   async delete(id) {
     await this.#store.delete(await this.slot(id));
@@ -642,6 +694,16 @@ function nextVersion(version) {
   // Past 2^53 a number no longer counts by one: start a new generation rather than repeat a version.
   if (!Number.isSafeInteger(n + 1)) return newVersion();
   return `${version.slice(0, at)}.${n + 1}`;
+}
+
+/** A row's sign-in marker: its version's generation, or, for a row with no valid version, its content. */
+function markerOf(raw) {
+  if (isVersion(raw?.version)) return `g:${raw.version.slice(0, raw.version.lastIndexOf('.'))}`;
+  try {
+    return `row:${JSON.stringify(raw)}`;
+  } catch {
+    return 'row:?';
+  }
 }
 
 function isVersion(v) {

@@ -130,6 +130,12 @@ export class AccountManager extends Emitter {
   #accounts = new Map();
   #active;
   #activating;
+  /**
+   * Per SET (`jti`): the grants an event could not read at its first failure here, with each one's sign-in
+   * marker. Only these may be removed, unread, when the receiver re-applies the event past its window.
+   * Bounded (oldest dropped).
+   */
+  #captured = new Map();
   #mutating;
   #channel;
 
@@ -490,11 +496,11 @@ export class AccountManager extends Emitter {
     return this.#end(key, reason);
   }
 
-  async #end(key, reason) {
+  async #end(key, reason, { tokensGone = false } = {}) {
     await this.#load();
     const a = this.#accounts.get(key);
     if (!a || (a.status !== 'signed-in' && a.status !== 'tokens-missing')) return a && { ...a };
-    const { account } = await this.#leave(key, 'ended', { revoke: false, reason });
+    const { account } = await this.#leave(key, 'ended', { revoke: false, reason, tokensGone });
     if (this.#activating !== key) await this.#afterLeaving(key);
     this.emit('ended', account, reason);
     this.emit('change');
@@ -584,18 +590,54 @@ export class AccountManager extends Emitter {
     // Every account that can be ended is, even past one that cannot: the application hears of each one
     // ended ('ended') as it is, and the event rejects once, at the end, so the receiver delivers it again.
     // The redelivery finds only the accounts still live.
+    // A grant this page cannot read (a key it does not have, the key provider failing, an entry that
+    // does not open) is never removed on the event's first deliveries: the event fails, so the receiver
+    // delivers it again, and the grants that were unreadable are captured with their sign-in markers.
+    // When the receiver re-applies the event past its window (`evt.reapplied`), only a captured grant
+    // still carrying the same marker is removed, by compare-and-delete, without reading it; a grant a
+    // newer sign-in wrote, or one not captured, is kept.
+    const jti = typeof evt?.jti === 'string' ? evt.jti : undefined;
+    const first = jti !== undefined && !evt?.reapplied && !this.#captured.has(jti);
+    const capture = first ? new Map() : undefined;
+    const held = jti !== undefined ? this.#captured.get(jti) : undefined;
     const ended = [];
     let failure;
     for (const a of targets) {
       const reason = evt.reasonUser?.en ?? `Ended by a ${evt.name ?? 'security'} event.`;
       try {
+        const grant = await this.#store.inspect(a.key);
+        if (grant.state === 'unreadable') {
+          if (!evt?.reapplied) {
+            capture?.set(a.key, grant.marker);
+            failure ??= new GNAPClientError('A grant named by a security event cannot be read here; it is kept for now',
+              { code: 'cache_key_unavailable' });
+            continue;
+          }
+          const marker = held?.get(a.key);
+          if (marker === undefined || marker !== grant.marker) continue;
+          const outcome = await this.#store.deleteIfMarker(a.key, marker);
+          if (outcome === 'changed') {
+            failure ??= new GNAPClientError('A grant named by a security event changed while it was being removed',
+              { code: 'cache_key_unavailable' });
+            continue;
+          }
+          if (outcome === 'kept') continue;
+          const after = await this.#end(a.key, reason, { tokensGone: true });
+          if (after) ended.push(after);
+          continue;
+        }
         const after = await this.#end(a.key, reason);
         if (after) ended.push(after);
       } catch (err) {
         failure ??= err;
       }
     }
+    if (capture?.size) {
+      this.#captured.set(jti, capture);
+      if (this.#captured.size > 10_000) this.#captured.delete(this.#captured.keys().next().value);
+    }
     if (failure) throw failure;
+    if (evt?.reapplied && jti !== undefined) this.#captured.delete(jti);
     return ended;
   }
 
@@ -652,7 +694,7 @@ export class AccountManager extends Emitter {
    * fails) is thrown, never swallowed: the account is not shown as signed out or ended while its grant is
    * still cached.
    */
-  async #leave(key, status, { revoke, reason }) {
+  async #leave(key, status, { revoke, reason, tokensGone = false }) {
     await this.#load();
     const a = this.#mustGet(key);
     let cached;
@@ -668,7 +710,8 @@ export class AccountManager extends Emitter {
         .then(() => this.#opts.onLeave(account, { getTokenSet: (opts) => this.#tokens.getTokenSet(key, opts) }))
         .catch(() => hookFailed('onLeave'));
     }
-    await this.#tokens.delete(key, { revoke });
+    // tokensGone: the grant was already removed, by marker, and a sign-in since may have written a new one.
+    if (!tokensGone) await this.#tokens.delete(key, { revoke });
     await this.#mutate(() => {
       this.#setStatus(key, status);
       const x = this.#accounts.get(key);
