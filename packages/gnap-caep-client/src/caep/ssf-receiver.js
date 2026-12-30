@@ -40,7 +40,8 @@ const NAMED_HANDLERS = {
  * @property {number} iat
  * @property {boolean} [reapplied]  True when a handler is run again from the retry list (see `retryWindowMs`),
  *           later than the SET was issued: a handler that ends sessions ends only those created at or
- *           before `iat`, so a sign-in made since is not ended by an old event.
+ *           before `iat`, so a sign-in made since is not ended by an old event. On a re-applied event `iat`
+ *           is the earlier of the SET's `iat` and the time it first failed here.
  * @property {string|undefined} txn
  * @property {Record<string, any>} set  All validated SET claims.
  * @property {string} raw               The SET as received (compact JWS).
@@ -834,6 +835,7 @@ export class SSFReceiver {
 
   /** Puts a SET's failed handlers on the retry list, bounded; one log line for the SET, naming nothing. */
   #defer(jti, failed) {
+    const first = this.#firstFailure.get(jti);
     this.#firstFailure.delete(jti);
     for (const item of failed) {
       if (this.#retryList.length >= this.#cfg.retryListSize) {
@@ -841,8 +843,12 @@ export class SSFReceiver {
         this.#emitError(new SSFError('The retry list of security events is full; the oldest was dropped', { code: 'retry_list_full' }),
           { phase: 'handler' });
       }
-      // The SET's iat goes with it: a re-application ends only what existed when the event was issued.
-      this.#retryList.push({ evt: { ...item.evt, reapplied: true }, iat: item.evt.iat, handlers: item.handlers });
+      // The SET's iat goes with it, but never later than the SET first failed here: a re-application ends
+      // only what existed by then, and a skewed or missing iat cannot widen it.
+      const failedAt = first === undefined ? undefined : Math.floor(first / 1000);
+      const set = Number.isFinite(item.evt.iat) ? item.evt.iat : undefined;
+      const iat = set === undefined ? failedAt : failedAt === undefined ? set : Math.min(set, failedAt);
+      this.#retryList.push({ evt: { ...item.evt, reapplied: true, iat }, iat, handlers: item.handlers });
     }
     this.#emitError(new SSFError('A security event could not be applied within the retry window; it is kept and retried',
       { code: 'handler_deferred' }), { phase: 'handler' });

@@ -980,7 +980,7 @@ describe('review fixes', () => {
       const alice = await w.add(later, 'alice');
       await w.add(old, 'alice');
       await new Promise((res) => setTimeout(res, 1100)); // the SET's iat is in whole seconds
-      const c = { t: 1_000_000_000_000 };
+      const c = { t: Date.now() }; // the receiver's clock, at the time the SET is issued
       const { r, stream, queue } = await streamFor(w, { now: () => c.t, retryWindowMs: 60_000 });
       later.attachReceiver(r);
       old.attachReceiver(r);
@@ -1021,6 +1021,114 @@ describe('review fixes', () => {
       assert.equal(await run({}, 90_000), 0, 'signed in 90 s after it: survives');
       assert.equal(await run({ retryClockSkewMs: 0 }, 30_000), 0, 'with the tolerance off, 30 s after survives');
       assert.equal(await run({ retryClockSkewMs: 0 }, 0), 1, 'with it off, a sign-in in the same second as the iat is ended');
+    } finally {
+      w.close();
+    }
+  });
+
+  /** A store whose deletes fail while `fail(n)` says so, n counting the deletes made. */
+  const failingStore = (fail) => {
+    const backing = new MemoryTokenStore();
+    let n = 0;
+    return {
+      get: (k) => backing.get(k), set: (k, v) => backing.set(k, v),
+      compareAndSet: (k, e, v) => backing.compareAndSet(k, e, v),
+      delete: (k) => {
+        if (fail(++n)) throw new Error('store unavailable');
+        backing.delete(k);
+      },
+      defaultCacheKeyProvider: backing.defaultCacheKeyProvider,
+    };
+  };
+  const both = (a, b) => ({ format: 'aliases', identifiers: [Subject.issSub(a.iss, a.sub), Subject.issSub(b.iss, b.sub)] });
+
+  it('partial removal: an event goes on past an account it cannot end, ends the rest, and rejects once', async () => {
+    const w = await stubWorld();
+    try {
+      let failing = false;
+      let first = true;
+      const store = failingStore(() => {
+        if (!failing || !first) return false;
+        first = false;
+        return true;
+      });
+      const m = await (await w.manager(store)).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      const ended = [];
+      m.on('ended', (a) => ended.push(a.sub));
+      failing = true;
+      await assert.rejects(m.revokeForEvent({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject: both(alice, bob), jti: 'p1' }),
+        /store unavailable/);
+      assert.deepEqual(ended, ['bob'], 'the second is ended in the same pass, and the application told');
+      await m.init();
+      assert.equal(m.get(alice.key).status, 'signed-in');
+      assert.equal(m.get(bob.key).status, 'ended');
+      const again = await m.revokeForEvent({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject: both(alice, bob), jti: 'p1' });
+      assert.deepEqual(again.map((a) => a.sub), ['alice'], 'a redelivery ends only the one left');
+      assert.deepEqual(ended, ['bob', 'alice']);
+    } finally {
+      w.close();
+    }
+  });
+
+  it('partial removal: the accounts ended before a failure are reported before the SET is redelivered', async () => {
+    const w = await stubWorld();
+    try {
+      let failing = false;
+      let deletes = 0;
+      const store = failingStore(() => failing && ++deletes === 2);
+      const m = await (await w.manager(store)).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      const ended = [];
+      m.on('ended', (a) => ended.push(a.sub));
+      const { r, stream, queue } = await streamFor(w);
+      m.attachReceiver(r);
+      failing = true;
+      await queue(RISC.ACCOUNT_DISABLED, both(alice, bob));
+      await r.poll();
+      assert.deepEqual(ended, ['alice'], 'the first, ended, is reported at once');
+      assert.equal(stream.queue.size, 1, 'and the SET is not acknowledged');
+      failing = false;
+      await r.poll();
+      await r.poll();
+      assert.deepEqual(ended, ['alice', 'bob'], 'the redelivery reports only the second');
+      assert.equal(stream.queue.size, 0);
+      await r.stop();
+    } finally {
+      w.close();
+    }
+  });
+
+  it('partial removal: a re-applied event is bounded by the time it first failed when its iat is later', async () => {
+    const w = await stubWorld();
+    try {
+      let failing = false;
+      const store = failingStore(() => failing);
+      const m = await (await w.manager(store, { retryClockSkewMs: 0 })).init();
+      const alice = await w.add(m, 'alice');
+      const pause = () => new Promise((res) => setTimeout(res, 1100));
+      await pause();
+      const c = { t: Date.now() }; // the SET first fails now, by the receiver's clock
+      await pause();
+      const bob = await w.add(m, 'bob'); // between the first failure and the SET's iat
+      await pause();
+      const { r, stream, queue } = await streamFor(w, { now: () => c.t, retryWindowMs: 60_000 });
+      m.attachReceiver(r);
+      await queue(RISC.ACCOUNT_DISABLED, both(alice, bob)); // iat: now, after both
+      failing = true;
+      await r.poll();
+      c.t += 120_000;
+      await r.poll();
+      await r.poll();
+      assert.equal(stream.queue.size, 0, 'refused, and on the retry list');
+      failing = false;
+      await r.poll();
+      await m.init();
+      assert.equal(m.get(alice.key).status, 'ended', 'signed in before the first failure: ended');
+      assert.equal(m.get(bob.key).status, 'signed-in', 'signed in after it: survives');
+      await r.stop();
     } finally {
       w.close();
     }

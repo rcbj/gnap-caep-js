@@ -546,9 +546,10 @@ export class AccountManager extends Emitter {
   /**
    * Ends the accounts a security event names, as `attachReceiver()` does; for SETs received another way.
    *
-   * Rejects when the removal cannot be made — the account list or a grant cannot be read with this page's
+   * Rejects when a removal cannot be made — the account list or a grant cannot be read with this page's
    * keys, or the store fails — so a receiver does not acknowledge the SET and the transmitter sends it
-   * again. Applying an event twice is harmless: an account already ended is left alone. An event the
+   * again. It goes on past an account it cannot end, ends every other one (each emits `ended`), and
+   * rejects once, at the end. Applying an event twice is harmless: an account already ended is left alone. An event the
    * receiver re-applies from its retry list (`evt.reapplied`) ends only accounts signed in at or before
    * the SET's `iat` plus `retryClockSkewMs`: a sign-in made later than that is not ended by it.
    * @param {import('./caep/ssf-receiver.js').SecurityEvent} evt
@@ -572,12 +573,21 @@ export class AccountManager extends Emitter {
       const second = (ms) => Math.floor(ms / 1000) * 1000;
       targets = targets.filter((a) => second(a.signedInAt ?? a.addedAt ?? 0) <= issued);
     }
+    // Every account that can be ended is, even past one that cannot: the application hears of each one
+    // ended ('ended') as it is, and the event rejects once, at the end, so the receiver delivers it again.
+    // The redelivery finds only the accounts still live.
     const ended = [];
+    let failure;
     for (const a of targets) {
       const reason = evt.reasonUser?.en ?? `Ended by a ${evt.name ?? 'security'} event.`;
-      const after = await this.#end(a.key, reason);
-      if (after) ended.push(after);
+      try {
+        const after = await this.#end(a.key, reason);
+        if (after) ended.push(after);
+      } catch (err) {
+        failure ??= err;
+      }
     }
+    if (failure) throw failure;
     return ended;
   }
 
