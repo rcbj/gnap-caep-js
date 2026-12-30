@@ -92,6 +92,11 @@ export const REVOKING_EVENTS = Object.freeze([
   ...DEFAULT_ENDING_EVENTS, CAEP.CREDENTIAL_CHANGE, CAEP.TOKEN_CLAIMS_CHANGE, RISC.IDENTIFIER_CHANGED,
 ]);
 
+/** A hook that threw or rejected: the sign-out goes on. Fixed text, naming no account. */
+function hookFailed(name) {
+  console.warn(`[gnap-caep-client] AccountManager: an ${name} hook failed; carrying on`);
+}
+
 /**
  * Every person signed in through one GNAP client in this browser, with ONE active account per tab.
  *
@@ -113,11 +118,6 @@ export const REVOKING_EVENTS = Object.freeze([
  * "forgotten" (account), "activation_error" (account, error), and "change" after any of them, including
  * changes made in another tab.
  */
-/** A hook that threw or rejected: the sign-out goes on. Fixed text, naming no account. */
-function hookFailed(name) {
-  console.warn(`[gnap-caep-client] AccountManager: an ${name} hook failed; carrying on`);
-}
-
 export class AccountManager extends Emitter {
   #client;
   #tokens;
