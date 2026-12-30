@@ -124,7 +124,7 @@ describe('bounded redelivery of a SET whose handlers fail', () => {
 
   it('a SET whose first failure was evicted from the bounded map is past its window, not given a new one', async () => {
     const c = { t: 1_000_000_000_000 };
-    const { r, stream, errors, queue } = await receiver({ now: () => c.t, retryWindowMs: 15 * MIN, jtiCacheSize: 1 });
+    const { r, stream, errors, queue } = await receiver({ now: () => c.t, retryWindowMs: 15 * MIN, failureTrackSize: 1 });
     r.onSessionRevoked(() => {
       throw new Error('down');
     });

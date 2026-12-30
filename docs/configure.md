@@ -230,6 +230,7 @@ const receiver = new SSFReceiver({
 | `retryListSize` | `10000` | The most SETs kept for re-running; when full the oldest is dropped (`retry_list_full`). |
 | `retryBudget` | `100` | The most retry-list entries one poll or `receiveSet()` re-applies; the next call starts after them (`retry_budget_exhausted`, logged once). |
 | `retryBudgetMs` | `2000` | The most time one call spends on the retry list. |
+| `failureTrackSize` | `10000` | How many SETs' first failures are remembered. A SET whose first failure was pushed out counts as past its window when it fails again. |
 | `now` | `Date.now` | The clock the window is measured with. |
 | `maxDeliveryAttempts` | — | No longer used; accepted and ignored. |
 | `maxSetAgeSec` | `0` (none) | Refuse SETs older than this. |

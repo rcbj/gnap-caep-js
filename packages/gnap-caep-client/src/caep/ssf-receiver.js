@@ -141,8 +141,9 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  *           100; the rest wait for the next call, which starts after them (`onError` gets
  *           `retry_budget_exhausted` once).
  * @property {number} [retryBudgetMs] The most time one call spends re-applying the retry list. Default 2000.
- *           A SET whose first failure has been pushed out of the bounded record of first failures
- *           (`jtiCacheSize`) counts as past its window when it fails again.
+ * @property {number} [failureTrackSize] How many SETs' first failures are remembered, and how many of those
+ *           pushed out are remembered as past their window. Default 10000. A SET whose first failure was
+ *           pushed out counts as past its window when it fails again.
  * @property {() => number} [now] The clock the retry window is measured with (milliseconds). Default `Date.now`.
  * @property {number} [maxDeliveryAttempts] No longer used: a SET whose handlers throw is never acknowledged
  *           after a number of deliveries (see `retryWindowMs`). Accepted and ignored.
@@ -208,7 +209,7 @@ export class SSFReceiver {
   #inFlight = new Set();
   #pendingAcks = [];
   #pendingErrs = {};
-  /** jti -> when its handlers first failed (`now()`); bounded like the jti cache. */
+  /** jti -> when its handlers first failed (`now()`); bounded by `failureTrackSize`. */
   #firstFailure = new Map();
   /** jtis whose first failure was evicted from #firstFailure: past their window, not given a new one. */
   #evicted = new Set();
@@ -239,6 +240,7 @@ export class SSFReceiver {
       allowInsecureRequests: false,
       requireTyp: true,
       jtiCacheSize: 10_000,
+      failureTrackSize: 10_000,
       httpTimeoutMs: 10_000,
       description: 'gnap-caep-client receiver',
       onEventReceived: logEventReceived,
@@ -846,11 +848,11 @@ export class SSFReceiver {
       if (this.#evicted.delete(jti)) return false;
       first = now;
       this.#firstFailure.set(jti, first);
-      if (this.#firstFailure.size > this.#cfg.jtiCacheSize) {
+      if (this.#firstFailure.size > this.#cfg.failureTrackSize) {
         const oldest = this.#firstFailure.keys().next().value;
         this.#firstFailure.delete(oldest);
         this.#evicted.add(oldest);
-        if (this.#evicted.size > this.#cfg.jtiCacheSize) this.#evicted.delete(this.#evicted.keys().next().value);
+        if (this.#evicted.size > this.#cfg.failureTrackSize) this.#evicted.delete(this.#evicted.keys().next().value);
       }
     }
     return now - first < this.#cfg.retryWindowMs;
