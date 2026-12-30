@@ -129,7 +129,8 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  *           A polled SET waits at the transmitter until it is read, so an age limit would throw away the
  *           signals a stopped receiver catches up on. A replay is caught by its `jti` whatever its age.
  * @property {number} [retryWindowMs] How long a SET whose handlers throw is left unacknowledged, for the
- *           transmitter to send again, counted from its first failure. Default 900000 (15 minutes). However
+ *           transmitter to send again, counted from its first failure; a SET issued (`iat`, by `now`) longer
+ *           ago than this is past it at its first failure. Default 900000 (15 minutes). However
  *           many times it comes, it is never acknowledged while a handler fails. After the window it is reported
  *           in `setErrs` and kept on this receiver's retry list, whose failed handlers run again at the start
  *           of every later poll and `receiveSet()` until they succeed; `onError` gets `handler_deferred` once
@@ -619,7 +620,7 @@ export class SSFReceiver {
       return events;
     }
     const jti = events[0].jti;
-    if (this.#withinWindow(jti)) {
+    if (this.#withinWindow(jti, events[0].iat)) {
       // Let it through the replay check when it comes again: it is the same SET, not applied yet.
       for (const evt of events) this.#seenJtis.delete(evt.jti);
       const err = new SSFError('A handler failed; deliver this SET again', { code: 'handler_failed' });
@@ -822,7 +823,7 @@ export class SSFReceiver {
       this.#pollHandlers -= 1;
     }
     if (failed.length) {
-      if (this.#withinWindow(jti)) {
+      if (this.#withinWindow(jti, events[0]?.iat)) {
         // Neither acknowledged nor reported, however many times it comes: the transmitter sends it again.
         // Let the redelivery through the replay check: it is the same SET, not applied yet.
         for (const evt of events) this.#seenJtis.delete(evt.jti);
@@ -839,9 +840,18 @@ export class SSFReceiver {
     if (!this.#pendingAcks.includes(jti)) this.#pendingAcks.push(jti);
   }
 
-  /** Records a SET's first failure, and says whether it is still within its retry window. */
-  #withinWindow(jti) {
+  /**
+   * Records a SET's first failure, and says whether it is still within its retry window. A SET issued
+   * longer ago than the window (by `iat`, on the receiver's clock) is past it, whatever this receiver
+   * remembers of it.
+   */
+  #withinWindow(jti, iat) {
     const now = this.#cfg.now();
+    if (Number.isFinite(iat) && now - iat * 1000 > this.#cfg.retryWindowMs) {
+      // The first failure, if recorded, stays for #defer(): it bounds what a re-application ends.
+      this.#evicted.delete(jti);
+      return false;
+    }
     let first = this.#firstFailure.get(jti);
     if (first === undefined) {
       // Its first failure was pushed out of the bounded map: it is past its window, not new.

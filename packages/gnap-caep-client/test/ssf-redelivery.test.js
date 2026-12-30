@@ -166,4 +166,24 @@ describe('bounded redelivery of a SET whose handlers fail', () => {
     assert.equal(errors.filter((e) => e.code === 'retry_budget_exhausted').length, 1, 'logged once');
     await r.stop();
   });
+
+  it('a SET issued longer ago than the window is refused and retry-listed at its first failure', async () => {
+    const c = { t: Date.now() + 20 * MIN }; // the receiver's clock: the SET's iat is 20 minutes old
+    const { r, stream, errors, queue } = await receiver({ now: () => c.t, retryWindowMs: 15 * MIN });
+    let fail = true;
+    let applied = 0;
+    r.onSessionRevoked(() => {
+      if (fail) throw new Error('down');
+      applied += 1;
+    });
+    await queue('old');
+    await r.poll(); // never seen before, fails: past the bound already
+    await r.poll(); // sends the refusal
+    assert.ok(stream.errs?.old, 'refused at once, with no window of its own');
+    assert.equal(errors.filter((e) => e.code === 'handler_deferred').length, 1);
+    fail = false;
+    await r.poll();
+    assert.equal(applied, 1, 'and applied later from the retry list');
+    await r.stop();
+  });
 });

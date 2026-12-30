@@ -226,7 +226,7 @@ const receiver = new SSFReceiver({
 | `eventsRequested` | every CAEP type | The event types a new stream asks for. |
 | `pollIntervalMs`, `maxEvents` | `5000`, `25` | Polling. |
 | `maxPollBackoffMs` | `60000` | A failed poll (other than 401) is retried after twice the interval, then four times, up to this. A success goes back to the interval. |
-| `retryWindowMs` | `900000` (15 minutes) | How long a SET whose handler threw is left unacknowledged for the transmitter to send again. It is never acknowledged while a handler fails; after the window it is reported in `setErrs` and its failed handlers are re-run here at the start of every later poll and `receiveSet()` (`onError` gets `handler_deferred` once). |
+| `retryWindowMs` | `900000` (15 minutes) | How long a SET whose handler threw is left unacknowledged for the transmitter to send again, counted from its first failure; a SET issued longer ago than this is past it at once. It is never acknowledged while a handler fails; after the window it is reported in `setErrs` and its failed handlers are re-run here at the start of every later poll and `receiveSet()` (`onError` gets `handler_deferred` once). |
 | `retryListSize` | `10000` | The most SETs kept for re-running; when full the oldest is dropped (`retry_list_full`). |
 | `retryBudget` | `100` | The most retry-list entries one poll or `receiveSet()` re-applies; the next call starts after them (`retry_budget_exhausted`, logged once). |
 | `retryBudgetMs` | `2000` | The most time one call spends on the retry list. |
