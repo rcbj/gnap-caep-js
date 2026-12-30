@@ -186,4 +186,62 @@ describe('bounded redelivery of a SET whose handlers fail', () => {
     assert.equal(applied, 1, 'and applied later from the retry list');
     await r.stop();
   });
+
+  it('a pending retry item past its end of life (pushed out of the bounded list) is dropped, logged once, and not run again', async () => {
+    const c = { t: 1_000_000_000_000 };
+    const { r, errors, queue } = await receiver({ now: () => c.t, retryWindowMs: MIN, retryListSize: 1 });
+    let fail = true;
+    const applied = [];
+    r.onSessionRevoked((evt) => {
+      if (fail) throw new Error('down');
+      applied.push(evt.jti);
+    });
+    await queue('first');
+    await r.poll();
+    c.t += 2 * MIN;
+    await r.poll(); // past the window: on the list
+    await queue('second');
+    await r.poll();
+    c.t += 2 * MIN;
+    await r.poll(); // the second past its window too: the first is pushed out
+    const full = errors.filter((e) => e.code === 'retry_list_full');
+    assert.equal(full.length, 1, 'logged once');
+    assert.doesNotMatch(full[0].message, /first|second/);
+    fail = false;
+    await r.poll();
+    await r.poll();
+    assert.equal(applied.length, 1, 'only the item still on the list is run again');
+    await r.stop();
+  });
+
+  it('drops a retry-list entry past its deadline unapplied, with one line, and applies one just inside it', async () => {
+    const c = { t: 1_000_000_000_000 };
+    const DAY = 24 * 60 * MIN;
+    const { r, errors, queue } = await receiver({ now: () => c.t, retryWindowMs: MIN, absoluteLifetime: DAY });
+    let fail = true;
+    const applied = [];
+    r.onSessionRevoked((evt) => {
+      if (fail) throw new Error('down');
+      applied.push(evt.jti);
+    });
+    await queue('old');
+    await r.poll(); // old: first failure at t0
+    c.t += 30_000;
+    await queue('young');
+    await r.poll(); // young: first failure at t0 + 30 s
+    c.t += 2 * MIN;
+    await r.poll(); // both past the window: on the list (deadlines t0 + window + a day + 60 s, and 30 s later)
+    await r.poll();
+    fail = false;
+    c.t = 1_000_000_000_000 + MIN + DAY + 60_000 + 10_000; // past old's deadline, inside young's
+    await r.poll();
+    const dropped = errors.filter((e) => e.code === 'retry_deadline_passed');
+    assert.equal(dropped.length, 1, 'one line for the pass');
+    assert.doesNotMatch(dropped[0].message, /old|young/);
+    assert.equal(applied.length, 1, 'only the entry inside its deadline is applied');
+    await r.poll();
+    assert.equal(applied.length, 1, 'and the dropped one never is');
+    assert.equal(errors.filter((e) => e.code === 'retry_deadline_passed').length, 1);
+    await r.stop();
+  });
 });

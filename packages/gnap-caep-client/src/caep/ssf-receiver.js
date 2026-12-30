@@ -4,6 +4,7 @@ import { verifyJwt } from '../jws.js';
 import { discoverSSFTransmitter } from '../discovery.js';
 import { GNAPError, SETValidationError, SSFError } from '../errors.js';
 import { httpRequest, readJson } from '../http.js';
+import { DEFAULT_ABSOLUTE_LIFETIME } from '../cache.js';
 import { isSecureUrl, randomToken } from '../util.js';
 import { CAEP, DELIVERY, eventName, SSF } from './constants.js';
 
@@ -145,6 +146,10 @@ const SSF_URL_MEMBERS = ['jwks_uri', 'configuration_endpoint', 'status_endpoint'
  * @property {number} [failureTrackSize] How many SETs' first failures are remembered, and how many of those
  *           pushed out are remembered as past their window. Default 10000. A SET whose first failure was
  *           pushed out counts as past its window when it fails again.
+ * @property {number} [absoluteLifetime] The token cache's absolute lifetime (milliseconds), which bounds how
+ *           long a retry-list entry is kept: its deadline is its first failure + `retryWindowMs` + this +
+ *           60 s, after which it is dropped (`onError` gets `retry_deadline_passed`, once per pass). Default
+ *           the cache's default, 30 days; 0 (a cache with no absolute lifetime) counts as 30 days.
  * @property {() => number} [now] The clock the retry window is measured with (milliseconds). Default `Date.now`.
  * @property {number} [maxDeliveryAttempts] No longer used: a SET whose handlers throw is never acknowledged
  *           after a number of deliveries (see `retryWindowMs`). Accepted and ignored.
@@ -235,6 +240,7 @@ export class SSFReceiver {
       maxSetAgeSec: 0,
       retryWindowMs: 900_000,
       retryListSize: 10_000,
+      absoluteLifetime: DEFAULT_ABSOLUTE_LIFETIME,
       retryBudget: 100,
       retryBudgetMs: 2000,
       now: Date.now,
@@ -870,8 +876,12 @@ export class SSFReceiver {
 
   /** Puts a SET's failed handlers on the retry list, bounded; one log line for the SET, naming nothing. */
   #defer(jti, failed) {
-    const first = this.#firstFailure.get(jti);
+    // A SET refused at once (by its iat, or as evicted) has no first failure recorded: this failure is it.
+    const first = this.#firstFailure.get(jti) ?? this.#cfg.now();
     this.#firstFailure.delete(jti);
+    // Past this, no grant the event could still be about is alive in the cache: the entry is dropped.
+    const lifetime = Number(this.#cfg.absoluteLifetime) > 0 ? Number(this.#cfg.absoluteLifetime) : 30 * 24 * 3600 * 1000;
+    const deadline = first + this.#cfg.retryWindowMs + lifetime + 60_000;
     for (const item of failed) {
       if (this.#retryList.length >= this.#cfg.retryListSize) {
         this.#retryList.shift();
@@ -880,10 +890,10 @@ export class SSFReceiver {
       }
       // The SET's iat goes with it, but never later than the SET first failed here: a re-application ends
       // only what existed by then, and a skewed or missing iat cannot widen it.
-      const failedAt = first === undefined ? undefined : Math.floor(first / 1000);
+      const failedAt = Math.floor(first / 1000);
       const set = Number.isFinite(item.evt.iat) ? item.evt.iat : undefined;
-      const iat = set === undefined ? failedAt : failedAt === undefined ? set : Math.min(set, failedAt);
-      this.#retryList.push({ evt: { ...item.evt, reapplied: true, iat }, iat, handlers: item.handlers });
+      const iat = set === undefined ? failedAt : Math.min(set, failedAt);
+      this.#retryList.push({ evt: { ...item.evt, reapplied: true, iat }, iat, deadline, handlers: item.handlers });
     }
     this.#emitError(new SSFError('A security event could not be applied within the retry window; it is kept and retried',
       { code: 'handler_deferred' }), { phase: 'handler' });
@@ -898,6 +908,14 @@ export class SSFReceiver {
       // #retrying is set, or it would never be cleared.
       await Promise.resolve();
       try {
+        // Entries past their deadline go first, unapplied, with one line for the pass.
+        const now = this.#cfg.now();
+        const live = this.#retryList.filter((item) => !(item.deadline <= now));
+        if (live.length !== this.#retryList.length) {
+          this.#retryList.splice(0, this.#retryList.length, ...live);
+          this.#emitError(new SSFError('Security events past their retry deadline were dropped from the retry list',
+            { code: 'retry_deadline_passed' }), { phase: 'handler' });
+        }
         // A budget per call (retryBudget entries or retryBudgetMs, whichever comes first), from a rotating
         // cursor: each entry tried goes to the back if it still fails, so a long list is worked through
         // over several calls rather than holding one up.

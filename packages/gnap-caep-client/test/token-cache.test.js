@@ -3,6 +3,7 @@
 // Signals, and redaction.
 import assert from 'node:assert/strict';
 import { inspect } from 'node:util';
+import { IDBFactory } from 'fake-indexeddb';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import {
   AccountManager, CacheStore, CAEP, clearDiscoveryCache, GNAPClient, GNAPClientError, GNAPError, GrantSet,
@@ -744,6 +745,250 @@ describe('review fixes', () => {
       await a.init();
       assert.equal(a.get(alice.key).status, 'ended');
       await r.stop();
+    } finally {
+      w.close();
+    }
+  });
+
+  it('an event whose subject names only a session ends the account holding it; a bare opaque id is a subject identifier only', async () => {
+    const w = await stubWorld();
+    try {
+      const m = await (await w.manager(new MemoryTokenStore())).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      const ask = async (subject) => (await m.revokeForEvent({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject, jti: `j-${Math.random()}` }))
+        .map((a) => a.sub);
+      const [s, t] = m.get(alice.key).sessions;
+      assert.ok(s && t, 'alice holds two sessions: her grant and its token');
+      assert.deepEqual(await ask(Subject.opaque(s)), [], 'a bare opaque id equal to a session id ends nothing');
+      assert.equal(m.get(alice.key).status, 'signed-in');
+      assert.deepEqual(await ask(Subject.complex({ session: Subject.opaque('a-session-nobody-holds') })), [], 'an unknown session ends nothing');
+      assert.deepEqual(await ask(Subject.complex({ session: Subject.opaque(s) })), ['alice'], 'a complex subject naming only her session ends her account');
+      assert.equal(m.get(alice.key).status, 'ended', 'with every session it has');
+      assert.equal(m.get(bob.key).status, 'signed-in', 'and nobody else');
+      await w.add(m, 'alice');
+      assert.deepEqual(await ask(Subject.opaque(alice.sub)), ['alice'], 'a bare opaque id equal to her sub ends her account');
+      assert.equal(m.get(bob.key).status, 'signed-in');
+    } finally {
+      w.close();
+    }
+  });
+
+  /** Two people over one store; bob's grant is put under a key id this page does not have. */
+  const unreadableWorld = async (w, backing = new MemoryTokenStore()) => {
+    const m = await (await w.manager(backing)).init();
+    const alice = await w.add(m, 'alice');
+    const bob = await w.add(m, 'bob');
+    const slots = new CacheStore(backing, { namespace: 'gnap-caep-client:accounts' });
+    const slotOf = (key) => slots.slot(key);
+    const foreign = async (key, change = (raw) => raw) => {
+      const slot = await slotOf(key);
+      backing.set(slot, change({ ...backing.get(slot), kid: 'a-key-this-page-does-not-have' }));
+    };
+    await foreign(bob.key);
+    const both = { format: 'aliases', identifiers: [Subject.issSub(alice.iss, 'alice'), Subject.issSub(bob.iss, 'bob')] };
+    const event = (jti, extra = {}) => ({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject: both, jti, iat: Math.floor(Date.now() / 1000) + 5, ...extra });
+    return { m, alice, bob, backing, slotOf, foreign, both, event };
+  };
+  const nextGen = (raw) => ({ ...raw, version: raw.version.replace(/\.(\d+)$/, (_, n) => `.${Number(n) + 1}`) });
+
+  it('uncaptured, past the bound: with the listing read at the first failure (even with nothing captured), a newer unreadable grant is kept and the event settles', async () => {
+    const w = await stubWorld();
+    try {
+      const inner = new MemoryTokenStore();
+      let failDelete = false;
+      const store = {
+        get: (k) => inner.get(k), set: (k, v) => inner.set(k, v),
+        delete: (k) => {
+          if (failDelete) throw new Error('store unavailable');
+          inner.delete(k);
+        },
+        compareAndSet: (k, e, v) => inner.compareAndSet(k, e, v),
+        compareAndDelete: (k, e) => inner.compareAndDelete(k, e),
+        defaultCacheKeyProvider: inner.defaultCacheKeyProvider,
+      };
+      const m = await (await w.manager(store)).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      const slots = new CacheStore(inner, { namespace: 'gnap-caep-client:accounts' });
+      const both = { format: 'aliases', identifiers: [Subject.issSub(alice.iss, 'alice'), Subject.issSub(bob.iss, 'bob')] };
+      const event = (extra = {}) => ({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject: both, jti: 'a1', iat: Math.floor(Date.now() / 1000) + 5, ...extra });
+      failDelete = true;
+      await assert.rejects(m.revokeForEvent(event()), /store unavailable/); // read fine, nothing unreadable: an empty capture
+      failDelete = false;
+      const slot = await slots.slot(bob.key);
+      inner.set(slot, { ...inner.get(slot), version: 'NEWSIGNINxxxxxxx.1', kid: 'a-key-this-page-does-not-have' });
+      const ended = await m.revokeForEvent(event({ reapplied: true }));
+      assert.deepEqual(ended.map((a) => a.sub), ['alice'], 'settles: the readable one ended');
+      assert.ok(inner.get(slot), 'the newer unreadable grant is kept');
+    } finally {
+      w.close();
+    }
+  });
+
+  it('uncaptured, past the bound: an account list unreadable at the first failure keeps the event pending until a listing is read, which becomes the capture', async () => {
+    const w = await stubWorld();
+    try {
+      const backing = new MemoryTokenStore();
+      const m = await (await w.manager(backing)).init();
+      const alice = await w.add(m, 'alice');
+      const bob = await w.add(m, 'bob');
+      const slots = new CacheStore(backing, { namespace: 'gnap-caep-client:accounts' });
+      const foreign = async (slot) => backing.set(slot, { ...backing.get(slot), kid: 'a-key-this-page-does-not-have' });
+      const listSlot = await slots.slot('accounts');
+      const bobSlot = await slots.slot(bob.key);
+      await foreign(bobSlot);
+      const list = backing.get(listSlot);
+      await foreign(listSlot);
+      const ids = [Subject.issSub(alice.iss, 'alice'), Subject.issSub(bob.iss, 'bob'), Subject.issSub(alice.iss, 'carol')];
+      const event = (extra = {}) => ({ type: RISC.ACCOUNT_DISABLED, name: 'account-disabled', subject: { format: 'aliases', identifiers: ids },
+        jti: 'b1', iat: Math.floor(Date.now() / 1000) + 30, ...extra });
+      await assert.rejects(m.revokeForEvent(event()), /key this page does not have/);
+      await assert.rejects(m.revokeForEvent(event({ reapplied: true })), /key this page does not have/, 'pending while the list is unreadable');
+      backing.set(listSlot, list);
+      await assert.rejects(m.revokeForEvent(event({ reapplied: true })), /cannot be read/, 'the first readable listing: captured, still pending');
+      assert.ok(backing.get(bobSlot), 'not deleted by the listing that captured it');
+      const carol = await w.add(m, 'carol'); // after that listing
+      const carolSlot = await slots.slot(carol.key);
+      await foreign(carolSlot);
+      const ended = await m.revokeForEvent(event({ reapplied: true }));
+      assert.deepEqual(ended.map((a) => a.sub), ['bob'], 'the captured grant is removed by its marker');
+      assert.equal(backing.get(bobSlot), undefined);
+      assert.ok(backing.get(carolSlot), 'one created after the listing is kept');
+    } finally {
+      w.close();
+    }
+  });
+
+  it('IndexedDBTokenStore compare-and-delete: at the version, at a stale one, and a row of an earlier format', async () => {
+    const saved = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+    Object.defineProperty(globalThis, 'indexedDB', { value: new IDBFactory(), configurable: true, writable: true });
+    try {
+      const store = new IndexedDBTokenStore({ database: 'cad' });
+      await store.set('k', { v: 1, version: 'AAAAAAAAAAAAAAAA.2' });
+      assert.equal(await store.compareAndDelete('k', 'AAAAAAAAAAAAAAAA.1'), false, 'a stale version');
+      assert.deepEqual(await store.get('k'), { v: 1, version: 'AAAAAAAAAAAAAAAA.2' }, 'kept');
+      assert.equal(await store.compareAndDelete('k', 'AAAAAAAAAAAAAAAA.2'), true, 'at the version');
+      assert.equal(await store.get('k'), undefined, 'removed');
+      assert.equal(await store.compareAndDelete('none', undefined), false, 'nothing held: nothing deleted');
+      // An earlier format: no version. Deleted only when "no version" is expected (docs/token-cache.md).
+      await store.set('old', { access_token: 'x' });
+      assert.equal(await store.compareAndDelete('old', 'AAAAAAAAAAAAAAAA.1'), false);
+      assert.ok(await store.get('old'));
+      assert.equal(await store.compareAndDelete('old', undefined), true);
+      assert.equal(await store.get('old'), undefined);
+    } finally {
+      if (saved) Object.defineProperty(globalThis, 'indexedDB', saved);
+      else delete globalThis.indexedDB;
+    }
+  });
+
+  it('compare-and-delete in the stores, and a row of an earlier format identified by its content', async () => {
+    for (const store of [new MemoryTokenStore(), new WebStorageTokenStore({ storage: fakeStorage() })]) {
+      store.set('k', { v: 1, version: 'AAAAAAAAAAAAAAAA.2' });
+      assert.equal(store.compareAndDelete('k', 'AAAAAAAAAAAAAAAA.1'), false);
+      assert.equal(store.compareAndDelete('none', undefined), false, 'nothing held: nothing deleted');
+      assert.equal(store.compareAndDelete('k', 'AAAAAAAAAAAAAAAA.2'), true);
+      assert.equal(store.get('k'), undefined);
+    }
+    const backing = new MemoryTokenStore();
+    const cache = new CacheStore(backing, { namespace: 'n' });
+    const slot = await cache.slot('old');
+    backing.set(slot, { access_token: 'x' });
+    const seen = await cache.inspect('old');
+    assert.equal(seen.state, 'unreadable');
+    backing.set(slot, { access_token: 'y' });
+    assert.equal(await cache.deleteIfMarker('old', seen.marker), 'kept', 'a different row is kept');
+    backing.set(slot, { access_token: 'x' });
+    assert.equal(await cache.deleteIfMarker('old', seen.marker), 'deleted');
+  });
+
+  it('unreadable grants, within the bound: kept, the event fails and is delivered again, the others ended', async () => {
+    const w = await stubWorld();
+    try {
+      const { m, alice, bob, backing, slotOf, both } = await unreadableWorld(w);
+      const ended = [];
+      m.on('ended', (a) => ended.push(a.sub));
+      const { r, stream, queue } = await streamFor(w);
+      m.attachReceiver(r);
+      await queue(RISC.ACCOUNT_DISABLED, both);
+      await r.poll();
+      await r.poll();
+      assert.equal(stream.queue.size, 1, 'not acknowledged');
+      assert.ok(backing.get(await slotOf(bob.key)), 'the unreadable grant is kept');
+      assert.deepEqual(ended, ['alice'], 'the readable one is ended and reported');
+      await m.init();
+      assert.equal(m.get(alice.key).status, 'ended');
+      assert.notEqual(m.get(bob.key).status, 'ended', 'and bob is not ended while his grant is kept');
+      await r.stop();
+    } finally {
+      w.close();
+    }
+  });
+
+  it('unreadable grants, past the bound: the captured one is removed by its marker, after a touch and a re-seal', async () => {
+    const w = await stubWorld();
+    try {
+      const { m, bob, backing, slotOf, foreign, event } = await unreadableWorld(w);
+      await assert.rejects(m.revokeForEvent(event('b1')), /cannot be read/);
+      assert.ok(backing.get(await slotOf(bob.key)), 'kept within the bound');
+      const slot = await slotOf(bob.key);
+      backing.set(slot, nextGen(backing.get(slot))); // a touch: the same sign-in, a later version
+      await foreign(bob.key, (raw) => ({ ...raw, kid: 'another-key', nonce: 'AAAAAAAAAAAAAAAA', ct: 'B'.repeat(43) })); // a re-seal
+      const ended = await m.revokeForEvent(event('b1', { reapplied: true }));
+      assert.deepEqual(ended.map((a) => a.sub), ['bob']);
+      assert.equal(backing.get(slot), undefined, 'removed');
+      assert.equal(m.get(bob.key).status, 'ended');
+    } finally {
+      w.close();
+    }
+  });
+
+  it('unreadable grants, past the bound: a newer sign-in, or a grant not captured, is kept', async () => {
+    const w = await stubWorld();
+    try {
+      const { m, alice, bob, backing, slotOf, foreign, event } = await unreadableWorld(w);
+      await assert.rejects(m.revokeForEvent(event('c1')), /cannot be read/);
+      await w.add(m, 'bob'); // a new sign-in after the first failure: same slot, a new marker
+      await foreign(bob.key);
+      await foreign(alice.key); // alice's grant: readable at the first failure (and so ended), now unreadable and not captured
+      await w.add(m, 'alice');
+      await foreign(alice.key);
+      const ended = await m.revokeForEvent(event('c1', { reapplied: true, iat: Math.floor(Date.now() / 1000) + 5 }));
+      assert.deepEqual(ended, []);
+      assert.ok(backing.get(await slotOf(bob.key)), "bob's newer grant is kept");
+      assert.ok(backing.get(await slotOf(alice.key)), "a grant that was not captured is kept");
+      await m.init();
+      assert.equal(m.get(bob.key).status, 'signed-in');
+    } finally {
+      w.close();
+    }
+  });
+
+  it('unreadable grants, past the bound: a grant that changes between the read and the delete is not deleted', async () => {
+    const w = await stubWorld();
+    try {
+      const inner = new MemoryTokenStore();
+      let interfere;
+      const store = {
+        get: (k) => inner.get(k), set: (k, v) => inner.set(k, v), delete: (k) => inner.delete(k),
+        compareAndSet: (k, e, v) => inner.compareAndSet(k, e, v),
+        compareAndDelete: (k, e) => {
+          interfere?.(k);
+          return inner.compareAndDelete(k, e);
+        },
+        defaultCacheKeyProvider: inner.defaultCacheKeyProvider,
+      };
+      const { m, bob, slotOf, event } = await unreadableWorld(w, store);
+      await assert.rejects(m.revokeForEvent(event('d1')), /cannot be read/);
+      const slot = await slotOf(bob.key);
+      interfere = (k) => {
+        if (k === slot) inner.set(k, nextGen(inner.get(k))); // somebody writes the same sign-in meanwhile
+      };
+      await assert.rejects(m.revokeForEvent(event('d1', { reapplied: true })), /changed while/);
+      assert.ok(inner.get(slot), 'not deleted blindly');
+      interfere = undefined;
+      assert.deepEqual((await m.revokeForEvent(event('d1', { reapplied: true }))).map((a) => a.sub), ['bob'], 'removed on the next try');
     } finally {
       w.close();
     }
