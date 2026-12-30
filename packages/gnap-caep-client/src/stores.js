@@ -1,14 +1,29 @@
+import { IndexedDBCacheKeyProvider, RandomCacheKeyProvider } from './cache.js';
+
 /**
  * Storage for tokens and for in-flight authorization transactions.
  *
- * Token store interface (async or sync methods):
+ * Token store interface (async or sync methods). `TokenManager` and `AccountManager` keep in it the
+ * envelopes `CacheStore` makes (docs/token-cache.md), at slots named by an HMAC of the account key.
+ * `compareAndSet` is optional: it replaces the value at `key` only if the value held there has
+ * `version === expectedVersion` (a string: a random generation and a counter), atomically, and says
+ * whether it did. Without it the library reads,
+ * checks and writes.
  * @typedef {object} TokenStore
  * @property {(key: string) => Promise<object|undefined>|object|undefined} get
  * @property {(key: string, value: object) => Promise<void>|void} set
  * @property {(key: string) => Promise<void>|void} delete
+ * @property {(key: string, expectedVersion: string, value: object) => Promise<boolean>|boolean} [compareAndSet]
  */
 
-/** @typedef {Record<string, any>} StoredTokens  A token set as a store keeps it (`TokenSet#toJSON()`). */
+/** @typedef {Record<string, any>} StoredTokens  A token set as a store keeps it (`GrantSet#serialize()`). */
+
+const INSPECT = Symbol.for('nodejs.util.inspect.custom');
+
+/** The version of a held value, as compareAndSet compares it. */
+function versionOf(held) {
+  return held && typeof held === 'object' && held.version !== undefined ? held.version : undefined;
+}
 
 /**
  * Tokens in memory only (the default, and what the browser-based apps BCP recommends): nothing
@@ -17,6 +32,8 @@
  */
 export class MemoryTokenStore {
   #map = new Map();
+  /** @type {RandomCacheKeyProvider|undefined} */
+  #keys;
   /** @param {string} key @returns {StoredTokens|undefined} */
   get(key) { return this.#map.get(key); }
   /** @param {string} key @param {StoredTokens} value */
@@ -25,6 +42,31 @@ export class MemoryTokenStore {
   delete(key) { this.#map.delete(key); }
   /** @returns {string[]} */
   keys() { return [...this.#map.keys()]; }
+
+  /**
+   * Replaces the value at key only if the one held is at `expectedVersion`. Synchronous, so atomic.
+   * @param {string} key @param {string} expectedVersion @param {StoredTokens} value
+   * @returns {boolean}
+   */
+  compareAndSet(key, expectedVersion, value) {
+    if (versionOf(this.#map.get(key)) !== expectedVersion) return false;
+    this.#map.set(key, value);
+    return true;
+  }
+
+  /**
+   * The key this store's cache entries are encrypted with: generated for this store, non-extractable,
+   * in memory only. Every TokenManager and AccountManager over this store shares it.
+   * @returns {RandomCacheKeyProvider}
+   */
+  get defaultCacheKeyProvider() {
+    this.#keys ??= new RandomCacheKeyProvider();
+    return this.#keys;
+  }
+
+  toString() { return '[MemoryTokenStore]'; }
+  toJSON() { return '[MemoryTokenStore]'; }
+  [INSPECT]() { return `[MemoryTokenStore ${this.#map.size} entries]`; }
 }
 
 /**
@@ -53,6 +95,44 @@ export class WebStorageTokenStore {
   set(key, value) { this.#storage.setItem(this.#prefix + key, JSON.stringify(value)); }
   /** @param {string} key */
   delete(key) { this.#storage.removeItem(this.#prefix + key); }
+
+  /** The keys held under this store's prefix. @returns {string[]} */
+  keys() {
+    const out = [];
+    for (let i = 0; i < this.#storage.length; i++) {
+      const k = this.#storage.key(i);
+      if (k?.startsWith(this.#prefix)) out.push(k.slice(this.#prefix.length));
+    }
+    return out;
+  }
+
+  /**
+   * Replaces the value at key only if the one held is at `expectedVersion`. Web Storage is synchronous
+   * within a page, and the library's writers hold a Web Lock across tabs.
+   * @param {string} key @param {string} expectedVersion @param {StoredTokens} value
+   * @returns {boolean}
+   */
+  compareAndSet(key, expectedVersion, value) {
+    let held;
+    try {
+      held = this.get(key);
+    } catch {
+      held = undefined;
+    }
+    if (versionOf(held) !== expectedVersion) return false;
+    this.set(key, value);
+    return true;
+  }
+
+  /**
+   * The key this store's cache entries are encrypted with: non-extractable, kept in IndexedDB where it
+   * works and in memory otherwise (`IndexedDBCacheKeyProvider.shared()`).
+   */
+  get defaultCacheKeyProvider() { return IndexedDBCacheKeyProvider.shared(); }
+
+  toString() { return '[WebStorageTokenStore]'; }
+  toJSON() { return '[WebStorageTokenStore]'; }
+  [INSPECT]() { return '[WebStorageTokenStore]'; }
 }
 
 /**
@@ -86,6 +166,8 @@ export class IndexedDBTokenStore {
         const req = fn(tx.objectStore('tokens'));
         tx.oncomplete = () => resolve(req.result);
         tx.onerror = () => reject(tx.error);
+        // An aborted transaction (quota exceeded, the database closed under it) fires abort, not error.
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
       });
     } finally {
       db.close();
@@ -98,11 +180,51 @@ export class IndexedDBTokenStore {
   async set(key, value) { await this.#tx('readwrite', (s) => s.put(value, key)); }
   /** @param {string} key */
   async delete(key) { await this.#tx('readwrite', (s) => s.delete(key)); }
+  /** @returns {Promise<string[]>} */
+  async keys() { return (await this.#tx('readonly', (s) => s.getAllKeys())).map(String); }
+
+  /**
+   * Replaces the value at key only if the one held is at `expectedVersion`, in one readwrite
+   * transaction: atomic across every tab of this origin.
+   * @param {string} key @param {string} expectedVersion @param {StoredTokens} value
+   * @returns {Promise<boolean>}
+   */
+  async compareAndSet(key, expectedVersion, value) {
+    const db = await this.#open();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction('tokens', 'readwrite');
+        const store = tx.objectStore('tokens');
+        let done = false;
+        const get = store.get(key);
+        get.onsuccess = () => {
+          if (versionOf(get.result) !== expectedVersion) return;
+          store.put(value, key);
+          done = true;
+        };
+        tx.oncomplete = () => resolve(done);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+      });
+    } finally {
+      db.close();
+    }
+  }
+
+  /**
+   * The key this store's cache entries are encrypted with: non-extractable, kept in IndexedDB
+   * (`IndexedDBCacheKeyProvider.shared()`), in memory if that ever fails.
+   */
+  get defaultCacheKeyProvider() { return IndexedDBCacheKeyProvider.shared(); }
+
+  toString() { return '[IndexedDBTokenStore]'; }
+  toJSON() { return '[IndexedDBTokenStore]'; }
+  [INSPECT]() { return '[IndexedDBTokenStore]'; }
 }
 
 /**
  * Grant transactions (the client nonce, the server nonce, the continuation) between the redirect to the AS and the
- * callback. Keyed by the client nonce; `take()` removes the entry as it reads it, so each transaction — and
+ * callback, sealed by `GNAPClient` where it can. Keyed by a random id of its own; `take()` removes the entry as it reads it, so each transaction — and
  * therefore each authorization response — can be used exactly once.
  *
  * Uses sessionStorage when present (per tab, cleared when the tab closes, survives the round trip to
@@ -173,6 +295,10 @@ export class TransactionStore {
       return undefined;
     }
   }
+
+  toString() { return '[TransactionStore]'; }
+  toJSON() { return '[TransactionStore]'; }
+  [INSPECT]() { return '[TransactionStore]'; }
 
   /**
    * Removes transactions older than `maxAgeMs` (abandoned sign-ins).

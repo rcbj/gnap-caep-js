@@ -63,8 +63,8 @@ async function withBusy(button, fn) {
 }
 
 const describe = (err) => {
-  const json = err?.response && typeof err.response === 'object' ? JSON.stringify(err.response) : '';
-  const detail = json && !err.message.includes(json) ? ` ${json}` : '';
+  // Never the response body: an authorization server's answer can carry tokens.
+  const detail = '';
   const status = err?.status && !err.message.includes(String(err.status)) ? ` (HTTP ${err.status})` : '';
   const msg = /Failed to fetch|NetworkError|Load failed/i.test(err?.message ?? '')
     ? `${err.message}: the authorization server refused the request from this origin (CORS), or is unreachable`

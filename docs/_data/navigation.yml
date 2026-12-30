@@ -5,6 +5,7 @@
     - { title: Overview, url: / }
     - { title: Signature and encryption algorithms, url: /algorithms.html }
     - { title: Configuring the module, url: /configure.html }
+    - { title: The token cache, url: /token-cache.html }
     - { title: Building a browser SPA, url: /spa-guide.html }
     - { title: API reference, url: /reference.html }
     - { title: TypeScript API (TypeDoc), url: /api/ }

@@ -1,8 +1,11 @@
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const INSPECT = Symbol.for('nodejs.util.inspect.custom');
 
 /**
  * What a GNAP grant gave this client: one access token, how to manage it, how to continue the grant, and
- * who the resource owner is. Serializable with `toJSON()` / `GrantSet.from()`.
+ * who the resource owner is. Serializable with `toJSON()` (or `serialize()`, the same) / `GrantSet.from()`.
+ * `toString()` and `util.inspect` leave out every token (and the subject's assertions), so printing a
+ * GrantSet leaks none; `toJSON()` keeps them, because applications persist grants with JSON.stringify.
  *
  * The access token is bound to the client key (it is presented as `Authorization: GNAP <value>` with an
  * HTTP message signature) unless `bearer` is true.
@@ -108,13 +111,46 @@ export class GrantSet {
     return out;
   }
 
+  /**
+   * Every field, tokens included: what a token store keeps. Never log it. The same as `toJSON()`.
+   * @returns {Record<string, any>}
+   */
+  serialize() {
+    return { ...this };
+  }
+
   /** @returns {Record<string, any>} */
   toJSON() {
     return { ...this };
   }
 
   /**
-   * @param {GrantSet|Record<string, any>} value  A GrantSet, or one as stored (`toJSON()`).
+   * The grant without its secrets: no access token, no management or continuation token, and no subject
+   * assertions (an ID Token is a bearer credential at some relying parties). What `util.inspect` shows.
+   * @returns {Record<string, any>}
+   */
+  redacted() {
+    const { access_token: _a, manage, continue: cont, subject, ...rest } = this;
+    const out = /** @type {Record<string, any>} */ ({ ...rest });
+    if (manage) out.manage = { uri: manage.uri };
+    if (cont) out.continue = { uri: cont.uri, ...(cont.wait !== undefined ? { wait: cont.wait } : {}) };
+    if (subject) {
+      const { assertions: _s, ...keep } = subject;
+      out.subject = keep;
+    }
+    return out;
+  }
+
+  toString() {
+    return `[GrantSet${this.grant_id ? ` ${this.grant_id}` : ''}]`;
+  }
+
+  [INSPECT]() {
+    return { GrantSet: this.redacted() };
+  }
+
+  /**
+   * @param {GrantSet|Record<string, any>} value  A GrantSet, or one as stored (`toJSON()` / `serialize()`).
    * @returns {GrantSet}
    */
   static from(value) {

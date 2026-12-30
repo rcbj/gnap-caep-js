@@ -21,12 +21,12 @@ npm install gnap-caep-client
 ```json
 {
   "dependencies": {
-    "gnap-caep-client": "^0.1.0"
+    "gnap-caep-client": "^0.2.0"
   }
 }
 ```
 
-**Versions** are ordinary semver: `^0.1.0` takes every later 0.1 release and nothing from 0.2. **Release channels:** `latest` (the default) is built from `main`; `next` holds pre-releases such as `0.1.1-next.3`, published by hand from `main` when one is needed (`npm install gnap-caep-client@next`).
+**Versions** are ordinary semver: `^0.2.0` takes every later 0.2 release and nothing from 0.3. **Release channels:** `latest` (the default) is built from `main`; `next` holds pre-releases such as `0.2.1-next.3`, published by hand from `main` when one is needed (`npm install gnap-caep-client@next`).
 
 **TypeScript.** The package ships declarations generated from the source's JSDoc. Use `"module": "NodeNext"` (or a bundler's resolution) so TypeScript reads the package's `exports`. The exported types include `GNAPClientConfig`, `GrantSet`, `SSFReceiverConfig`, `SecurityEvent`, `SecurityEventHandler`, `SSFErrorContext`, `Account`, `AccountManagerOptions`, `TokenStore` and `KeyStore`.
 
@@ -56,6 +56,11 @@ What this library verifies, what it signs, and what it encrypts or decrypts is i
 | **TLS** | The grant endpoint, the finish URI, the interaction URI, the JWKS and every SSF URL must use `https`; loopback `http` is allowed for development. |
 | **Rotation** | Concurrent rotations are merged into one request, and across tabs a Web Lock ensures a management token is never presented twice. A deletion waits for a rotation in flight. |
 | **Token storage** | A `GrantSet`'s `claims` come only from the client's own validation; the response cannot set its prototype, methods, `claims` or expiry. |
+| **Encrypted cache** | Every cached entry is an AES-256-GCM envelope (WebCrypto, fresh nonce, bound to its slot), at a slot named by an HMAC of the account key. The library's stores use a non-extractable key: in IndexedDB where it works, in memory otherwise. A store of your own is encrypted with `cacheKeyProvider`. An entry that does not authenticate is deleted and read as signed out. See [the token cache](../../docs/token-cache.md). |
+| **Lifetimes** | `idleTimeout` (24 h) and `absoluteLifetime` (30 days), checked at every read. |
+| **Rotation written back safely** | Compare-and-set over the entry the rotation started from: a grant signed out or revoked meanwhile is never written back, and the new token is revoked. |
+| **Revocation on Shared Signals** | `accounts.attachReceiver(receiver)` ends the accounts a CAEP `session-revoked` or RISC `sessions-revoked`, `account-disabled`, `account-purged`, `credential-compromise` names; with `endOn`, also `credential-change`, `token-claims-change` and `identifier-changed`. |
+| **Redaction** | `toString()`, `util.inspect` and `redacted()` of a `GrantSet` carry no token (`toJSON()` keeps every field, for persisting); key providers and stores print only their name. |
 
 **Not included:**
 
@@ -115,7 +120,7 @@ A trusted client the AS issues tokens to with nobody asked gets `{ grantSet }` f
 
 A continuation answered `too_fast` is retried after its `wait`, within `maxWaitSec` (default 10).
 
-`GrantSet` fields: `access_token` (the value), `token_type` (`"GNAP"`), `bearer`, `flags`, `access`, `manage`, `continue`, `grant_id`, `instance_id`, `grant_endpoint`, `key_thumbprint`, `subject` (as the AS sent it), `claims` (as the client validated it), `expires_at`, `issued_at`. Methods: `isExpired(skew)`, `expiresIn()`, `canRotate()`, `sessionIds()`, `toJSON()`, `GrantSet.from(json)`.
+`GrantSet` fields: `access_token` (the value), `token_type` (`"GNAP"`), `bearer`, `flags`, `access`, `manage`, `continue`, `grant_id`, `instance_id`, `grant_endpoint`, `key_thumbprint`, `subject` (as the AS sent it), `claims` (as the client validated it), `expires_at`, `issued_at`. Methods: `isExpired(skew)`, `expiresIn()`, `canRotate()`, `sessionIds()`, `toJSON()` and `serialize()` (every field, the stored form), `redacted()` (without tokens), `GrantSet.from(json)`.
 
 `sessionIds()` answers `gnap-grant:<grant id>` and, for a JWT access token, `gnap-token:<jti>`: the sessions iya-sts names in a CAEP `session-revoked` when the grant or the token is revoked.
 
@@ -197,7 +202,7 @@ await caep.start({ catchUp: true });                    // discover, create or r
 
 `onEventReceived` runs once for every accepted event, before the typed handlers; the default, `logEventReceived`, prints the event's name and `jti` only. `onEvent(uri, fn)`, `onAnyEvent(fn)` and `onUnhandledEvent(fn)` handle anything else, RISC included.
 
-**SET validation:** a compact JWS with `typ` `secevent+jwt` and one of the [signature algorithms](../../docs/algorithms.md#signature-algorithms), verified against the transmitter's JWKS; `iss` the transmitter; `aud` the stream's (fails closed without one); `jti`, `iat` and exactly one event; `iat` not in the future; a stream event about this stream; a replayed `jti` dropped. **Acknowledgement:** only after the handlers ran without throwing, up to `maxDeliveryAttempts` (default 5); only a definitely invalid SET is reported as an error; polls never overlap; `stop()` sends the acknowledgements still owed, and a handler may await it on its own receiver (it then returns at once, and the poll sends them when it ends); the poll endpoint must be on the transmitter's origin.
+**SET validation:** a compact JWS with `typ` `secevent+jwt` and one of the [signature algorithms](../../docs/algorithms.md#signature-algorithms), verified against the transmitter's JWKS; `iss` the transmitter; `aud` the stream's (fails closed without one); `jti`, `iat` and exactly one event; `iat` not in the future; a stream event about this stream; a replayed `jti` dropped. **Acknowledgement:** only after the handlers ran without throwing, never after a number of deliveries: a SET whose handler throws is left for the transmitter to send again for `retryWindowMs` (default 15 minutes), then reported in `setErrs` and re-run here from a bounded retry list (`retryListSize`, default 10000) until it succeeds; `receiveSet()` rejects with a retryable error within the window; only a definitely invalid SET is otherwise reported as an error; polls never overlap; `stop()` sends the acknowledgements still owed, and a handler may await it on its own receiver (it then returns at once, and the poll sends them when it ends); the poll endpoint must be on the transmitter's origin.
 
 ## API summary
 
@@ -226,7 +231,7 @@ await caep.start({ catchUp: true });                    // discover, create or r
 
 **`AccountManager(client, opts)`**: `init`, `list`, `get`, `active`, `activeKey`, `identity`, `accountsForSubject`, `signIn`, `addAccount`, `reauthenticate`, `handleCallback`, `activate`, `getTokenSet`, `rotate`, `signOut`, `signOutAll`, `end`, `forget`, `close`.
 
-**Keys and stores:** `ClientKey`, `IndexedDBKeyStore`, `WebStorageKeyStore`, `MemoryKeyStore`, `MemoryTokenStore`, `WebStorageTokenStore`, `IndexedDBTokenStore`, `TransactionStore`. **Low level:** `signRequest`, `contentDigest`, `interactionHash`, `discoverGrantServer`, `validateGrantServerMetadata`, `discoverSSFTransmitter`. **Errors:** `GNAPClientError` (with `code`), `GNAPError` (the AS's error, `error` and `error_description`), `ValidationError`, `SETValidationError`, `SSFError`.
+**Keys and stores:** `ClientKey`, `IndexedDBKeyStore`, `WebStorageKeyStore`, `MemoryKeyStore`, `MemoryTokenStore`, `WebStorageTokenStore`, `IndexedDBTokenStore`, `TransactionStore`. **Token cache:** `CacheStore`, `RandomCacheKeyProvider`, `IndexedDBCacheKeyProvider`, `StaticCacheKeyProvider`, `DEFAULT_ENDING_EVENTS`, `REVOKING_EVENTS`. **Low level:** `signRequest`, `contentDigest`, `interactionHash`, `discoverGrantServer`, `validateGrantServerMetadata`, `discoverSSFTransmitter`. **Errors:** `GNAPClientError` (with `code`), `GNAPError` (the AS's error, `error` and `error_description`), `ValidationError`, `SETValidationError`, `SSFError`.
 
 ## Tests
 
